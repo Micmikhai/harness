@@ -1,0 +1,13 @@
+node_modules/
+*.log
+.DS_Store
+Thumbs.db
+
+# Local secrets and runtime data (config.json, harness.db, file snapshots)
+.env
+.env.*
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.harness/
