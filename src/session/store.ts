@@ -70,6 +70,24 @@ export interface SnapshotRow {
 
 export type ToolCallStatus = "pending" | "allowed" | "denied" | "ok" | "error" | "blocked";
 
+const TOOL_CALL_STATUSES: ToolCallStatus[] = ["pending", "allowed", "denied", "ok", "error", "blocked"];
+
+/** One row of the tool audit log, as the web UI needs it. */
+export interface ToolCallRow {
+  id: number;
+  sessionId: string;
+  /** The assistant message that asked for the tool, when known. */
+  messageId: number | null;
+  turnId: string | null;
+  name: string;
+  arguments: string;
+  status: ToolCallStatus;
+  /** First ~1000 characters of the tool result, kept for the audit log. */
+  result: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface NewSnapshot {
   sessionId: string;
   turnId: string;
@@ -140,6 +158,14 @@ export class SessionStore {
     const rows = this.db
       .prepare(`SELECT * FROM sessions ORDER BY updated_at DESC, rowid DESC LIMIT ?`)
       .all(limit) as RawRow[];
+    return rows.map(mapSession);
+  }
+
+  /** Sessions that belong to one project folder, newest first. */
+  listSessionsForCwd(cwd: string, limit = 50): SessionRow[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM sessions WHERE cwd = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?`)
+      .all(cwd, limit) as RawRow[];
     return rows.map(mapSession);
   }
 
@@ -261,6 +287,14 @@ export class SessionStore {
     this.db
       .prepare(`UPDATE tool_calls SET status = ?, result = ?, updated_at = ? WHERE id = ?`)
       .run(status, result ?? null, Date.now(), id);
+  }
+
+  /** Every audit row for a session, oldest first (used to rebuild the web UI). */
+  listToolCallsForSession(sessionId: string): ToolCallRow[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM tool_calls WHERE session_id = ? ORDER BY id ASC`)
+      .all(sessionId) as RawRow[];
+    return rows.map(mapToolCallRow);
   }
 
   // ------------------------------------------------------------------- usage
@@ -410,6 +444,23 @@ function mapMessage(row: RawRow): StoredMessage {
     toolName: asNullableString(row.tool_name),
     reasoning: asNullableString(row.reasoning),
     createdAt: asNumber(row.created_at),
+  };
+}
+
+function mapToolCallRow(row: RawRow): ToolCallRow {
+  const rawStatus = asString(row.status, "pending");
+  const status = TOOL_CALL_STATUSES.includes(rawStatus as ToolCallStatus) ? (rawStatus as ToolCallStatus) : "pending";
+  return {
+    id: asNumber(row.id),
+    sessionId: asString(row.session_id),
+    messageId: row.message_id === null || row.message_id === undefined ? null : asNumber(row.message_id),
+    turnId: asNullableString(row.turn_id),
+    name: asString(row.name),
+    arguments: asString(row.arguments),
+    status,
+    result: asNullableString(row.result),
+    createdAt: asNumber(row.created_at),
+    updatedAt: asNumber(row.updated_at),
   };
 }
 

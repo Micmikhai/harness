@@ -15,6 +15,7 @@
    `npm link`.
    ========================================================================== */
 
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
@@ -43,6 +44,8 @@ import { LineReader } from "./ui/input.ts";
 import { Renderer } from "./ui/render.ts";
 import { runRepl } from "./ui/repl.ts";
 import { terminalSafe } from "./util/text.ts";
+import { WebRuntime } from "./web/runtime.ts";
+import { startWebServer, type WebServerHandle } from "./web/server.ts";
 
 interface CliValues {
   help?: boolean;
@@ -52,6 +55,9 @@ interface CliValues {
   plan?: boolean;
   prompt?: string;
   cwd?: string;
+  repl?: boolean;
+  "no-open"?: boolean;
+  port?: string;
 }
 
 // ------------------------------------------------------------------ output
@@ -105,7 +111,8 @@ function printUsage(): void {
       `${bold("Harness")} — a personal coding agent powered by FreeLLMAPI`,
       "",
       bold("Usage"),
-      "  harness [options]              start a chat in the current folder",
+      "  harness                        open the local web UI in your browser",
+      "  harness --repl                 chat in the terminal instead",
       '  harness -p "message"           send one message, print the reply, exit',
       "  harness init                   save the FreeLLMAPI URL, API key and default model",
       "  harness doctor                 check config, database, gateway and default model",
@@ -117,8 +124,15 @@ function printUsage(): void {
       "      --plan                     start in Plan mode (read-only planning)",
       "  -p, --prompt <text>            run one message and exit (non-interactive)",
       "      --cwd <folder>             work in another folder",
+      "      --repl                     use the terminal chat instead of the web UI",
+      "      --port <number>            port for the web UI (default: a free port)",
+      "      --no-open                  do not open the browser automatically",
       "  -v, --version                  print the version",
       "  -h, --help                     show this help",
+      "",
+      bold("Web UI"),
+      "  Runs on 127.0.0.1 only. The one-time link printed at startup holds a random",
+      "  access token; the browser keeps it in a private cookie. The API key is never sent.",
       "",
       bold("Modes"),
       "  Build  can read, edit, write and run commands; every change asks for approval.",
@@ -232,6 +246,103 @@ async function cmdRepl(values: CliValues): Promise<number> {
     reader.dispose();
     store.close();
   }
+}
+
+// ----------------------------------------------------------------- web UI
+
+function parsePort(value: string | undefined): number | null {
+  if (value === undefined) return 0;
+  if (!/^\d{1,5}$/.test(value)) return null;
+  const port = Number(value);
+  return port >= 0 && port <= 65535 ? port : null;
+}
+
+/** Open the user's real default browser. Failure is fine: the URL is printed. */
+function openInBrowser(url: string): void {
+  try {
+    const platform = process.platform;
+    const command = platform === "win32" ? "rundll32.exe" : platform === "darwin" ? "open" : "xdg-open";
+    const args = platform === "win32" ? ["url.dll,FileProtocolHandler", url] : [url];
+    const child = spawn(command, args, { detached: true, stdio: "ignore", windowsHide: true });
+    child.on("error", () => {
+      // The terminal shows the link; nothing else to do.
+    });
+    child.unref();
+  } catch {
+    // The terminal shows the link; nothing else to do.
+  }
+}
+
+async function cmdUi(values: CliValues): Promise<number> {
+  let cwd: string;
+  try {
+    cwd = resolveProjectCwd(values.cwd);
+  } catch (error) {
+    fail(errorMessage(error));
+    return 1;
+  }
+
+  const port = parsePort(values.port);
+  if (port === null) {
+    fail("--port must be a number between 0 and 65535.");
+    return 2;
+  }
+
+  const home = harnessHome();
+  let store: SessionStore;
+  try {
+    store = new SessionStore(openDatabase(databasePathFor()));
+  } catch (error) {
+    fail(`Could not open the session database: ${errorMessage(error)}`);
+    return 1;
+  }
+
+  const runtime = new WebRuntime({
+    store,
+    cwd,
+    harnessHome: home,
+    version: packageVersion(),
+    initialModel: values.model,
+    initialPlan: Boolean(values.plan),
+  });
+
+  let server: WebServerHandle;
+  try {
+    server = await startWebServer({ runtime, port });
+  } catch (error) {
+    store.close();
+    fail(`Could not start the web UI: ${errorMessage(error)}`);
+    return 1;
+  }
+
+  out("\n");
+  out(`${bold("Harness")} ${dim(`v${packageVersion()}`)} ${dim("· local web UI")}\n\n`);
+  out(`  ${dim("folder ")}  ${cwd}\n`);
+  out(`  ${dim("open   ")}  ${server.tokenUrl}\n`);
+  if (!runtime.isConfigured()) {
+    out(`  ${yellow("!")} No config yet: add your FreeLLMAPI details in the browser.\n`);
+  }
+  out(`\n${dim("Only 127.0.0.1 can reach this server. Press Ctrl+C to stop it.")}\n\n`);
+
+  if (!values["no-open"]) openInBrowser(server.tokenUrl);
+
+  return await new Promise<number>((resolve) => {
+    let stopping = false;
+    const stop = async (): Promise<void> => {
+      if (stopping) return;
+      stopping = true;
+      runtime.dispose();
+      await server.close();
+      store.close();
+      resolve(0);
+    };
+    process.once("SIGINT", () => {
+      void stop();
+    });
+    process.once("SIGTERM", () => {
+      void stop();
+    });
+  });
 }
 
 // ------------------------------------------------------------- one-shot mode
@@ -563,6 +674,9 @@ async function main(): Promise<number> {
         plan: { type: "boolean" },
         prompt: { type: "string", short: "p" },
         cwd: { type: "string" },
+        repl: { type: "boolean" },
+        "no-open": { type: "boolean" },
+        port: { type: "string" },
       },
     });
     values = parsed.values as CliValues;
@@ -590,14 +704,15 @@ async function main(): Promise<number> {
   if (command === "init") return cmdInit();
   if (command === "doctor") return cmdDoctor();
   if (command === "models") return cmdModels();
-  if (command) {
+  if (command && command !== "ui" && command !== "repl") {
     fail(`Unknown command "${command}".`);
     printUsage();
     return 2;
   }
 
   if (values.prompt !== undefined) return cmdOneShot(values.prompt, values);
-  return cmdRepl(values);
+  if (values.repl || command === "repl") return cmdRepl(values);
+  return cmdUi(values);
 }
 
 const exitCode = await main().catch((error: unknown) => {

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="color-scheme" content="light" />
+    <meta name="theme-color" content="#f3e3c6" />
+    <title>Harness HQ</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="preload" href="/fonts/silkscreen-700.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/fonts/pixelify-sans.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#command-center">Skip to Command Center</a>
+    <div id="app" class="boot-screen">
+      <div class="boot-card">
+        <div class="boot-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+        <p class="boot-title">Harness HQ</p>
+        <p class="boot-sub">Switching on the office lights…</p>
+      </div>
+    </div>
+    <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+    <noscript>
+      <div class="noscript">
+        <strong>Harness HQ needs JavaScript.</strong>
+        <p>This local office page renders the floor and talks to the Harness agent using JavaScript. Enable it and reload.</p>
+      </div>
+    </noscript>
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>

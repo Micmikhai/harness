@@ -99,7 +99,7 @@ describe("harness CLI (end to end against the mock gateway)", () => {
   test("--version prints the package version", async () => {
     const result = await runCli(["--version"], {});
     assert.equal(result.code, 0);
-    assert.equal(result.stdout.trim(), "harness 0.1.0");
+    assert.equal(result.stdout.trim(), "harness 0.2.0");
   });
 
   test("--help explains commands, options and modes", async () => {
