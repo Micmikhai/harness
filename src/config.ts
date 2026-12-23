@@ -5,7 +5,7 @@
    the API key, which must be supplied by the user.
 
    Environment overrides:
-     FREELLMAPI_BASE_URL   e.g. http://127.0.0.1:3001/v1
+     FREELLMAPI_BASE_URL   e.g. http://127.0.0.1:31415/v1
      FREELLMAPI_API_KEY    the unified key from the FreeLLMAPI dashboard
      HARNESS_MODEL         default model (e.g. "auto", "auto:coding")
      HARNESS_HOME          folder for config + database (default ~/.harness)
@@ -16,7 +16,7 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 
-export const DEFAULT_BASE_URL = "http://127.0.0.1:3001/v1";
+export const DEFAULT_BASE_URL = "http://127.0.0.1:31415/v1";
 
 export const configSchema = z.object({
   baseUrl: z.string().url().default(DEFAULT_BASE_URL),

@@ -330,6 +330,10 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       sendResult(res, await runtime.listModels());
       return;
     }
+    if (pathname === "/api/detect-gateway" && req.method === "GET") {
+      sendResult(res, await runtime.detectGateway());
+      return;
+    }
 
     if (req.method === "POST") {
       if (!sameOrigin(req)) {
@@ -378,6 +382,9 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           return;
         case "/api/setup":
           sendResult(res, runtime.setup(value));
+          return;
+        case "/api/connect-local":
+          sendResult(res, await runtime.connectLocal(value));
           return;
         default:
           break;

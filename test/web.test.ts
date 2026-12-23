@@ -336,6 +336,8 @@ describe("web runtime", () => {
     const harness = makeHarness({ configured: false });
     try {
       assert.equal(harness.runtime.state().configured, false);
+      // First run is not an error: the setup screen explains what to do.
+      assert.equal(harness.runtime.state().setupError, undefined);
       assert.equal(harness.runtime.submitTurn("hello").ok, false);
 
       const invalid = harness.runtime.setup({ baseUrl: "not a url", apiKey: "sk-live-1234567890", model: "auto" });

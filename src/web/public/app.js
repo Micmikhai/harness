@@ -43,6 +43,8 @@ const ui = {
   models: null,
   modelsError: null,
   modelsLoading: false,
+  modelFilter: "",
+  showOffline: false,
   globalListeners: false,
   stick: true,
   chatFrame: 0,
@@ -967,6 +969,8 @@ function updateRoster() {
 async function toggleModels() {
   if (ui.modelsOpen) { closeModelPopover(); return; }
   ui.modelsOpen = true;
+  ui.modelFilter = "";
+  ui.showOffline = false;
   updateModelPopover();
   if (!ui.models && !ui.modelsLoading) await loadModels();
 }
@@ -995,14 +999,17 @@ function updateModelPopover() {
   if (!pop) return;
   pop.hidden = !ui.modelsOpen;
   if (!ui.modelsOpen) { pop.replaceChildren(); return; }
-  const data = ui.data;
-  const currentModel = data && data.session ? data.session.model : "";
-  const busy = isBusy();
   pop.replaceChildren();
+  const currentModel = ui.data && ui.data.session ? ui.data.session.model : "";
 
+  const refresh = el("button", {
+    class: "icon-btn tiny", type: "button", title: "Ask the gateway for models again", "aria-label": "Refresh model list",
+    disabled: ui.modelsLoading, onClick: () => void loadModels(),
+  }, icon("rotate", 13));
   pop.append(el("div", { class: "popover-head" },
     el("div", {}, el("strong", { text: "Model for this desk" }), el("span", { text: "Changing the model only affects the current session." })),
-    el("button", { class: "icon-btn tiny", type: "button", "aria-label": "Close model picker", onClick: closeModelPopover }, icon("x", 14))));
+    el("div", { class: "popover-head-actions" }, refresh,
+      el("button", { class: "icon-btn tiny", type: "button", "aria-label": "Close model picker", onClick: closeModelPopover }, icon("x", 14)))));
 
   if (ui.modelsLoading && !ui.models) {
     pop.append(el("div", { class: "popover-state" }, el("span", { class: "mini-spinner", "aria-hidden": "true" }), el("span", { text: "Asking the gateway for models…" })));
@@ -1013,21 +1020,36 @@ function updateModelPopover() {
   } else if (ui.models && ui.models.length === 0) {
     pop.append(el("div", { class: "popover-state" }, el("p", { text: "The gateway did not list any models. You can still type one below." })));
   } else if (ui.models) {
-    pop.append(el("div", { class: "model-list" }, ui.models.map((model) => {
-      const active = model.id === currentModel;
-      return el("button", {
-        class: `model-option${active ? " active" : ""}`, type: "button", disabled: busy,
-        onClick: () => void chooseModel(model.id),
-      },
-        el("span", { class: "model-radio", "aria-hidden": "true" }),
-        el("span", { class: "model-option-main" },
-          el("span", { class: "model-id", text: model.id }),
-          el("span", { class: "model-tags" },
-            model.router ? el("span", { class: "mini-tag", text: "router" }) : null,
-            el("span", { class: `mini-tag${model.ready ? " ok" : ""}`, text: model.ready ? "ready" : "offline" }),
-            model.contextLength ? el("span", { class: "mini-tag", text: `${compactNumber(model.contextLength)} ctx` }) : null)),
-        active ? icon("check", 15) : null);
-    })));
+    const offlineCount = ui.models.filter((model) => !model.ready).length;
+    if (ui.models.length > 12) {
+      const filter = el("input", {
+        class: "field-input small model-filter", type: "search", placeholder: `Filter ${ui.models.length} models…`,
+        value: ui.modelFilter, "aria-label": "Filter models", spellcheck: "false", autocomplete: "off",
+      });
+      filter.addEventListener("input", () => {
+        ui.modelFilter = filter.value;
+        renderModelList(listHost);
+      });
+      pop.append(filter);
+    }
+    // Keep this control above the list: with hundreds of models, a toggle at
+    // the bottom would be impossible to find.
+    if (offlineCount > 0) {
+      pop.append(el("button", {
+        class: `model-offline-toggle${ui.showOffline ? " open" : ""}`, type: "button",
+        "aria-pressed": ui.showOffline ? "true" : "false",
+        onClick: (event) => {
+          event.stopPropagation();
+          ui.showOffline = !ui.showOffline;
+          updateModelPopover();
+        },
+      }, icon("chevron", 13), el("span", {
+        text: ui.showOffline ? "Hide unavailable models" : `Show ${offlineCount} unavailable model${offlineCount === 1 ? "" : "s"}`,
+      })));
+    }
+    const listHost = el("div", { class: "model-list" });
+    pop.append(listHost);
+    renderModelList(listHost);
   }
 
   const input = el("input", { class: "field-input small", type: "text", placeholder: currentModel || "auto", "aria-label": "Custom model id", spellcheck: "false", autocomplete: "off" });
@@ -1038,6 +1060,51 @@ function updateModelPopover() {
     if (value) void chooseModel(value);
   });
   pop.append(form);
+}
+
+function renderModelList(host) {
+  const currentModel = ui.data && ui.data.session ? ui.data.session.model : "";
+  const busy = isBusy();
+  const query = ui.modelFilter.trim().toLowerCase();
+  const match = (model) =>
+    !query || [model.id, model.name, model.provider].filter(Boolean).some((value) => String(value).toLowerCase().includes(query));
+  const visible = (ui.models || []).filter(match);
+  const ready = visible.filter((model) => model.ready);
+  const offline = visible.filter((model) => !model.ready);
+  const showOffline = ui.showOffline || query.length > 0;
+  host.replaceChildren();
+
+  if (visible.length === 0) {
+    host.append(el("div", { class: "popover-state" }, el("p", { text: "No models match that filter." })));
+    return;
+  }
+  if (ready.length > 0) {
+    host.append(el("span", { class: "model-group", text: `Ready to use · ${ready.length}` }));
+    for (const model of ready) host.append(modelOption(model, currentModel, busy));
+  }
+  if (offline.length > 0 && showOffline) {
+    host.append(el("span", { class: "model-group muted", text: `Unavailable · ${offline.length}` }));
+    for (const model of offline) host.append(modelOption(model, currentModel, busy));
+  }
+}
+
+function modelOption(model, currentModel, busy) {
+  const active = model.id === currentModel;
+  const disabled = busy || !model.ready;
+  return el("button", {
+    class: `model-option${active ? " active" : ""}${model.ready ? "" : " offline"}`, type: "button", disabled,
+    title: model.ready ? model.id : `${model.id} is not available yet — add a provider key in FreeLLMAPI.`,
+    onClick: () => void chooseModel(model.id),
+  },
+    el("span", { class: "model-radio", "aria-hidden": "true" }),
+    el("span", { class: "model-option-main" },
+      el("span", { class: "model-id", text: model.id }),
+      model.name && model.name !== model.id ? el("span", { class: "model-name", text: model.name }) : null,
+      el("span", { class: "model-tags" },
+        model.router ? el("span", { class: "mini-tag", text: "router" }) : null,
+        el("span", { class: `mini-tag${model.ready ? " ok" : ""}`, text: model.ready ? "ready" : "unavailable" }),
+        model.contextLength ? el("span", { class: "mini-tag", text: `${compactNumber(model.contextLength)} ctx` }) : null)),
+    active ? icon("check", 15) : null);
 }
 
 async function chooseModel(model) {
@@ -1199,16 +1266,20 @@ function renderSetup(data) {
   app.dataset.screen = "setup";
   app.replaceChildren();
 
+  const defaultBase = "http://127.0.0.1:31415/v1";
   const field = (labelText, name, type, value, placeholder) => {
     const input = el("input", { class: "field-input", type, name, value, placeholder, autocomplete: name === "apiKey" ? "off" : "on", spellcheck: "false" });
     return { input, label: el("label", { class: "field" }, el("span", { class: "field-label", text: labelText }), input) };
   };
-  const baseField = field("Gateway base URL", "baseUrl", "text", "http://127.0.0.1:3001/v1", "http://127.0.0.1:3001/v1");
+  const baseField = field("Gateway base URL", "baseUrl", "text", defaultBase, defaultBase);
   const keyField = field("API key", "apiKey", "password", "", "Paste the key from your gateway");
   const modelField = field("Default model", "model", "text", "auto", "auto, auto:coding, or a model id");
   const submit = el("button", { class: "btn primary wide", type: "submit" }, icon("key", 16), el("span", { text: "Save and open the office" }));
   const errorLine = el("p", { class: "form-error", hidden: true });
   const form = el("form", { class: "setup-form" }, baseField.label, keyField.label, modelField.label, submit, errorLine);
+
+  let baseTouched = false;
+  baseField.input.addEventListener("input", () => { baseTouched = true; });
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -1226,6 +1297,99 @@ function renderSetup(data) {
     }
   });
 
+  // Local FreeLLMAPI detection: the server probes the desktop app's port and
+  // can read the unified key it already saved, so connecting is one click.
+  const found = el("div", { class: "setup-found", hidden: true });
+  const detect = { busy: false, detection: null, error: null };
+  const onSetup = () => app.dataset.screen === "setup";
+
+  async function checkLocal() {
+    if (detect.busy) return;
+    detect.busy = true;
+    detect.error = null;
+    renderFound();
+    try {
+      const response = await fetch("/api/detect-gateway", { headers: { accept: "application/json" } });
+      let payload = null;
+      try { payload = await response.json(); } catch { payload = null; }
+      if (!response.ok || !payload || payload.ok !== true) {
+        throw new Error((payload && payload.error) || `The server answered ${response.status}.`);
+      }
+      detect.detection = payload.detection || null;
+      if (detect.detection && detect.detection.found && detect.detection.baseUrl && !baseTouched) {
+        baseField.input.value = detect.detection.baseUrl;
+      }
+    } catch (error) {
+      detect.error = error instanceof Error ? error.message : String(error);
+    } finally {
+      detect.busy = false;
+      if (onSetup()) renderFound();
+    }
+  }
+
+  async function connectLocal() {
+    if (detect.busy) return;
+    detect.busy = true;
+    errorLine.hidden = true;
+    renderFound();
+    const result = await postAction("/api/connect-local", {}, { silent: true });
+    detect.busy = false;
+    if (result.ok) {
+      await refreshState();
+      return;
+    }
+    errorLine.textContent = result.error || "Could not connect to FreeLLMAPI.";
+    errorLine.hidden = false;
+    if (onSetup()) renderFound();
+  }
+
+  function renderFound() {
+    if (!found) return;
+    found.hidden = false;
+    found.replaceChildren();
+    if (detect.busy) {
+      found.className = "setup-found checking";
+      found.append(el("span", { class: "mini-spinner", "aria-hidden": "true" }), el("p", { text: "Looking for FreeLLMAPI on this computer…" }));
+      return;
+    }
+    if (detect.error) {
+      found.className = "setup-found off";
+      found.append(
+        el("span", { class: "found-dot", "aria-hidden": "true" }),
+        el("div", { class: "found-copy" }, el("strong", { text: "Could not check for FreeLLMAPI" }), el("p", { text: detect.error })),
+        el("button", { class: "btn soft small", type: "button", onClick: () => void checkLocal() }, icon("rotate", 13), el("span", { text: "Check again" })),
+      );
+      return;
+    }
+    const local = detect.detection;
+    if (!local || !local.found) {
+      found.className = "setup-found off";
+      found.append(
+        el("span", { class: "found-dot", "aria-hidden": "true" }),
+        el("div", { class: "found-copy" },
+          el("strong", { text: "No FreeLLMAPI found yet" }),
+          el("p", { text: "Open the FreeLLMAPI app on this computer, then check again — or type the address by hand below." })),
+        el("button", { class: "btn soft small", type: "button", onClick: () => void checkLocal() }, icon("rotate", 13), el("span", { text: "Check again" })),
+      );
+      return;
+    }
+    found.className = "setup-found on";
+    const title = local.kind === "freellmapi" ? "FreeLLMAPI is running" : "A local model gateway is running";
+    const detail = local.needsKey ? "It is asking for its unified key." : "It answered without a key.";
+    found.append(
+      el("span", { class: "found-dot", "aria-hidden": "true" }),
+      el("div", { class: "found-copy" },
+        el("strong", { text: title }),
+        el("p", { text: `${local.baseUrl} · ${detail}` }),
+        el("p", { class: "found-note", text: local.keyAvailable
+          ? "The unified key saved by the FreeLLMAPI app will be used. It stays on this computer."
+          : "Paste the unified key from the FreeLLMAPI dashboard below, then save." })),
+      local.keyAvailable
+        ? el("button", { class: "btn primary small", type: "button", onClick: () => void connectLocal() }, icon("key", 13), el("span", { text: "Connect FreeLLMAPI" }))
+        : el("button", { class: "btn soft small", type: "button", onClick: () => void checkLocal() }, icon("rotate", 13), el("span", { text: "Check again" })),
+    );
+  }
+
   const card = el("div", { class: "setup-card" },
     el("div", { class: "setup-brand" }, el("span", { class: "brand-mark", "aria-hidden": "true" }, brandMark(46)),
       el("div", { class: "brand-text" }, el("h1", { text: "Harness HQ" }), el("span", { text: "The Floor" }))),
@@ -1234,6 +1398,8 @@ function renderSetup(data) {
       el("h2", { text: "Connect your model gateway" }),
       el("p", { text: "Harness runs entirely on this computer and talks to your OpenAI-compatible gateway. Add the address, key and default model once. Your key is stored locally and never shown back to this page." })),
     data.setupError ? el("div", { class: "setup-error" }, icon("alert", 17), el("p", { text: data.setupError })) : null,
+    found,
+    el("div", { class: "setup-or" }, el("span", { text: "or connect by hand" })),
     form,
     el("ul", { class: "setup-points" },
       el("li", {}, icon("folder", 15), el("span", { text: "Tools are locked to your current project folder." })),
@@ -1242,6 +1408,7 @@ function renderSetup(data) {
   app.append(card);
   ui.setup = { errorLine };
   setTimeout(() => baseField.input.focus(), 0);
+  void checkLocal();
 }
 
 function teardownShell() {

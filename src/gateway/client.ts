@@ -28,6 +28,8 @@ export interface GatewayModel {
   contextLength?: number;
   /** Free-text owner / provider name when the gateway supplies one. */
   provider?: string;
+  /** Friendly display name FreeLLMAPI ships alongside the id, when present. */
+  name?: string;
 }
 
 /** Anything that can answer a chat request. The agent loop depends on this
@@ -130,18 +132,22 @@ export class Gateway implements ChatProvider {
       .map((item) => {
         const id = typeof item.id === "string" ? item.id : "";
         // Some gateway builds add execution_status; when it is absent we
-        // assume the model is usable.
+        // fall back to FreeLLMAPI's "available" flag, then assume usable.
         const status = readString(item, ["execution_status", "executionStatus", "status"]);
+        const available = typeof item.available === "boolean" ? item.available : undefined;
         const topProvider = (item.top_provider ?? item.topProvider) as Record<string, unknown> | undefined;
         const contextLength =
           readNumber(item, ["context_length", "contextLength", "context_window", "contextWindow"]) ??
           (topProvider ? readNumber(topProvider, ["context_length", "contextLength"]) : undefined);
+        const name = readString(item, ["name", "display_name", "displayName"]);
+        const provider = readString(item, ["owned_by", "ownedBy", "provider", "family"]);
         return {
           id,
-          ready: status ? status === "ready" : true,
+          ready: status !== undefined ? status === "ready" && available !== false : available !== undefined ? available : true,
           router: id === "auto" || id === "fusion" || id.startsWith("auto:"),
-          contextLength,
-          provider: readString(item, ["owned_by", "ownedBy", "provider", "family"]),
+          ...(contextLength !== undefined ? { contextLength } : {}),
+          ...(name ? { name } : {}),
+          ...(provider ? { provider } : {}),
         };
       })
       .filter((model) => model.id.length > 0);

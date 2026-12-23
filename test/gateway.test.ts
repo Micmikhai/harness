@@ -627,6 +627,9 @@ describe("Gateway.listModels", () => {
               { id: "provider/model-a", object: "model", execution_status: "ready", context_length: 128000, owned_by: "provider-a" },
               { id: "provider/model-b", object: "model", execution_status: "unavailable" },
               { id: "provider/model-c", object: "model", top_provider: { context_length: 32000 } },
+              { id: "provider/model-d", object: "model", name: "Model D", available: true },
+              { id: "provider/model-e", object: "model", available: false },
+              { id: "provider/model-f", object: "model", execution_status: "needsKey", available: true },
               { id: "" },
               "not-an-object",
             ],
@@ -637,10 +640,20 @@ describe("Gateway.listModels", () => {
         const models = await gatewayFor(server.baseUrl).listModels();
         assert.deepEqual(
           models.map((model) => model.id),
-          ["auto", "auto:coding", "fusion", "provider/model-a", "provider/model-b", "provider/model-c"],
+          [
+            "auto",
+            "auto:coding",
+            "fusion",
+            "provider/model-a",
+            "provider/model-b",
+            "provider/model-c",
+            "provider/model-d",
+            "provider/model-e",
+            "provider/model-f",
+          ],
         );
         const byId = new Map(models.map((model) => [model.id, model]));
-        assert.deepEqual(byId.get("auto"), { id: "auto", ready: true, router: true, contextLength: undefined, provider: undefined });
+        assert.deepEqual(byId.get("auto"), { id: "auto", ready: true, router: true });
         assert.equal(byId.get("auto:coding")?.router, true);
         assert.equal(byId.get("fusion")?.router, true);
         assert.equal(byId.get("provider/model-a")?.router, false);
@@ -650,6 +663,12 @@ describe("Gateway.listModels", () => {
         assert.equal(byId.get("provider/model-b")?.ready, false);
         assert.equal(byId.get("provider/model-c")?.ready, true);
         assert.equal(byId.get("provider/model-c")?.contextLength, 32000);
+        // Newer FreeLLMAPI builds send a friendly name and an `available` flag
+        // instead of execution_status for some entries.
+        assert.equal(byId.get("provider/model-d")?.ready, true);
+        assert.equal(byId.get("provider/model-d")?.name, "Model D");
+        assert.equal(byId.get("provider/model-e")?.ready, false);
+        assert.equal(byId.get("provider/model-f")?.ready, false);
 
         const request = server.requests[0];
         assert.equal(request.headers.authorization, "Bearer test-key");

@@ -129,6 +129,18 @@ export interface UiModel {
   router: boolean;
   contextLength?: number;
   provider?: string;
+  /** Friendly name from the gateway, e.g. "Qwen3.8 Flash Next". */
+  name?: string;
+}
+
+/** What the setup screen learns about a gateway running on this computer. */
+export interface UiGatewayDetection {
+  found: boolean;
+  baseUrl: string | null;
+  kind: "freellmapi" | "openai-compatible" | null;
+  needsKey: boolean;
+  keyAvailable: boolean;
+  local: boolean;
 }
 
 export interface UiApprovalAnswer {

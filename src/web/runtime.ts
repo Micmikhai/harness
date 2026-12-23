@@ -19,14 +19,16 @@ import { z } from "zod";
 import type { AgentEvent, TurnResult } from "../agent/events.ts";
 import { Agent } from "../agent/loop.ts";
 import { configSchema, errorMessage, loadConfig, saveConfig, type HarnessConfig } from "../config.ts";
-import { Gateway, type ChatProvider } from "../gateway/client.ts";
+import { Gateway, type ChatProvider, type GatewayModel } from "../gateway/client.ts";
 import { GatewayError } from "../gateway/errors.ts";
 import type { SessionRow, SessionStore } from "../session/store.ts";
 import type { ApprovalDecision, ApprovalRequest } from "../tools/types.ts";
 import type { Mode, Usage } from "../types.ts";
 import { buildEntries } from "./entries.ts";
+import { detectLocalGateway, readDesktopUnifiedKey } from "./local-gateway.ts";
 import type {
   UiConfigInfo,
+  UiGatewayDetection,
   UiLiveState,
   UiModel,
   UiSessionInfo,
@@ -151,7 +153,10 @@ export class WebRuntime {
     } catch (error) {
       this.config = null;
       this.provider = null;
-      this.setupError = errorMessage(error);
+      const message = errorMessage(error);
+      // A missing config file is simply the first-run state: the setup screen
+      // already explains what to do, so it should not show a red error banner.
+      this.setupError = message.startsWith("No config found at ") ? undefined : message;
     }
   }
 
@@ -504,6 +509,7 @@ export class WebRuntime {
             router: model.router,
             ...(model.contextLength !== undefined ? { contextLength: model.contextLength } : {}),
             ...(model.provider ? { provider: model.provider } : {}),
+            ...(model.name ? { name: model.name } : {}),
           }),
         ),
       };
@@ -623,6 +629,25 @@ export class WebRuntime {
 
   // ---------------------------------------------------------------- setup
 
+  /** Look for FreeLLMAPI on this computer so setup can offer one-click connect. */
+  async detectGateway(): Promise<WebResult<{ detection: UiGatewayDetection }>> {
+    const detection = await detectLocalGateway(this.env, {
+      ...(this.config ? { currentBaseUrl: this.config.baseUrl } : {}),
+    });
+    return { ok: true, detection };
+  }
+
+  /** Drop the old agent and point an empty session at the new default model. */
+  private activateConfig(): void {
+    this.agent = null;
+    this.resetLive();
+    const session = this.store.getSession(this.sessionId);
+    if (session && this.store.getMessageCount(session.id) === 0) {
+      this.store.updateSession(session.id, { model: this.config?.model ?? "auto" });
+    }
+    this.broadcastState();
+  }
+
   setup(input: unknown): WebResult {
     if (this.running || this.compacting) return fail(409, "Stop the current turn first.");
 
@@ -644,7 +669,7 @@ export class WebRuntime {
       const messages = new Set<string>();
       for (const issue of parsed.error.issues) {
         const field = issue.path[0];
-        if (field === "baseUrl") messages.add("Enter the FreeLLMAPI base URL (for example http://127.0.0.1:3001/v1).");
+        if (field === "baseUrl") messages.add("Enter the FreeLLMAPI base URL (for example http://127.0.0.1:31415/v1).");
         else if (field === "apiKey") messages.add("Paste the unified API key from the FreeLLMAPI dashboard (no spaces).");
         else if (field === "model") messages.add("Enter a default model without spaces (for example auto).");
         else messages.add(issue.message);
@@ -665,17 +690,99 @@ export class WebRuntime {
 
     this.reloadConfig();
     if (!this.config) return fail(500, this.setupError ?? "The config could not be loaded.");
-    this.agent = null;
-    this.resetLive();
+    this.activateConfig();
+    return { ok: true };
+  }
 
-    // A brand-new conversation should use the new default model.
-    const session = this.store.getSession(this.sessionId);
-    if (session && this.store.getMessageCount(session.id) === 0) {
-      this.store.updateSession(session.id, { model: this.config.model });
+  /**
+   * One-click connect to the FreeLLMAPI desktop app on this computer.
+   * The unified key is read from FreeLLMAPI's own database on the server and
+   * never travels to the browser; the gateway is checked before saving.
+   */
+  async connectLocal(
+    input?: unknown,
+  ): Promise<WebResult<{ baseUrl: string; model: string; readyModels: number; totalModels: number }>> {
+    if (this.running || this.compacting) return fail(409, "Stop the current turn first.");
+
+    const raw = (input !== null && typeof input === "object" && !Array.isArray(input) ? input : {}) as Record<
+      string,
+      unknown
+    >;
+    const requestedModel = typeof raw.model === "string" ? raw.model.trim() : "";
+    if (requestedModel && (requestedModel.length > 200 || /\s/.test(requestedModel))) {
+      return fail(400, "Model names cannot contain spaces.");
     }
 
-    this.broadcastState();
-    return { ok: true };
+    const detection = await detectLocalGateway(this.env, { loopbackOnly: true });
+    if (!detection.found || !detection.baseUrl) {
+      return fail(
+        404,
+        "FreeLLMAPI is not answering on this computer yet. Open the FreeLLMAPI app, then try again — or type the gateway details by hand.",
+      );
+    }
+    const apiKey = await readDesktopUnifiedKey(this.env);
+    if (!apiKey) {
+      return fail(
+        400,
+        "FreeLLMAPI is running, but Harness could not read its unified key automatically. Copy the key from the FreeLLMAPI dashboard and paste it below.",
+      );
+    }
+
+    const candidate = configSchema.safeParse({
+      ...(this.config ?? {}),
+      baseUrl: detection.baseUrl,
+      apiKey,
+      model: requestedModel || "auto",
+    });
+    if (!candidate.success) {
+      return fail(400, `Those settings are not valid: ${candidate.error.issues.map((issue) => issue.message).join("; ")}`);
+    }
+
+    let models: GatewayModel[];
+    try {
+      models = await new Gateway(candidate.data).listModels();
+    } catch (error) {
+      return fail(401, describeError(error));
+    }
+    if (models.length === 0) {
+      return fail(
+        502,
+        "FreeLLMAPI answered, but it did not list any models. Add a provider key in the FreeLLMAPI dashboard, then try again.",
+      );
+    }
+
+    let model = requestedModel;
+    if (!model) {
+      const previous = this.config?.model;
+      const pick =
+        models.find((entry) => entry.ready && entry.id === previous) ??
+        models.find((entry) => entry.ready && entry.router) ??
+        models.find((entry) => entry.ready) ??
+        models[0];
+      model = pick.id;
+    }
+
+    const saved = configSchema.safeParse({ ...candidate.data, model });
+    if (!saved.success) {
+      return fail(400, `Those settings are not valid: ${saved.error.issues.map((issue) => issue.message).join("; ")}`);
+    }
+
+    try {
+      saveConfig(saved.data, { home: this.harnessHome });
+    } catch (error) {
+      return fail(500, `Could not save the config: ${errorMessage(error)}`);
+    }
+
+    this.reloadConfig();
+    if (!this.config) return fail(500, this.setupError ?? "The config could not be loaded.");
+    this.activateConfig();
+    return {
+      ok: true,
+      baseUrl: saved.data.baseUrl,
+      model: saved.data.model,
+      readyModels: models.filter((entry) => entry.ready).length,
+      totalModels: models.length,
+    };
   }
 
   // -------------------------------------------------------------- shutdown
