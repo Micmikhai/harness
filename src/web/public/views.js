@@ -262,6 +262,13 @@ export function buildOfficeTab(ctx) {
     el("div", {}, el("span", { text: "Total tokens" }), el("strong", { text: formatNumber(usage.totalTokens) })),
     el("div", {}, el("span", { text: "Messages" }), el("strong", { text: formatNumber(session ? session.messageCount : 0) }))));
 
+  frag.append(el("div", { class: "gateway-row" },
+    el("div", { class: "gateway-copy" },
+      el("strong", { text: "FreeLLMAPI desktop app" }),
+      el("span", { text: "Reconnect if the app started on a new port or its key changed. Keeps the model at this desk." })),
+    el("button", { class: "btn soft small", type: "button", disabled: data.live.running || data.live.compacting, onClick: actions.reconnectLocal },
+      icon("rotate", 13), el("span", { text: "Reconnect FreeLLMAPI" }))));
+
   frag.append(el("div", { class: "team-section-head" },
     el("h3", { text: "People on the floor" }),
     el("button", { class: "btn soft small", type: "button", disabled: data.live.running || data.live.compacting, onClick: actions.openHire },

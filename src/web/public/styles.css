@@ -609,7 +609,7 @@ img { max-width: 100%; }
 .popover-head span { display: block; font-size: 11.5px; color: var(--muted); margin-top: 2px; }
 .popover-state { display: flex; flex-direction: column; align-items: center; gap: 7px; padding: 12px 6px; text-align: center; font-size: 12.5px; color: var(--muted); }
 .popover-state.error { color: #8a392d; }
-.model-list { display: flex; flex-direction: column; gap: 4px; overflow-y: auto; max-height: 220px; padding-right: 2px; }
+.model-list { display: flex; flex-direction: column; gap: 4px; overflow-y: auto; max-height: 300px; padding-right: 2px; }
 .model-option {
   display: flex; align-items: center; gap: 7px; width: 100%; padding: 6px 7px;
   background: #f8ecd8; border: 2px solid transparent; border-radius: 7px;
@@ -642,6 +642,17 @@ img { max-width: 100%; }
 .model-offline-toggle:hover { background: #f8ecd8; color: var(--ink); }
 .model-offline-toggle svg { flex: none; transition: transform 0.15s ease; }
 .model-offline-toggle.open svg { transform: rotate(180deg); }
+
+/* ------------------------------------------------------------------ office tab */
+
+.gateway-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 10px 12px; background: #f8ecd8; border: 2px solid #e6d3b4; border-radius: 10px;
+}
+.gateway-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.gateway-copy strong { font-family: var(--font-pixel); font-size: 8.5px; font-weight: 400; }
+.gateway-copy span { font-size: 11.5px; color: var(--muted); line-height: 1.4; }
+.gateway-row .btn { flex: none; }
 
 /* ------------------------------------------------------------------ buttons & fields */
 

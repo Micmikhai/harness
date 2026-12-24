@@ -637,6 +637,16 @@ function actions() {
     },
     selectSession(id) { void selectSession(id); },
     openHire() { openHireModal(); },
+    async reconnectLocal() {
+      if (!ui.data || isBusy()) return;
+      const model = ui.data.session ? ui.data.session.model : "";
+      const result = await postAction("/api/connect-local", model ? { model } : {});
+      if (!result.ok) return;
+      ui.models = null;
+      ui.modelsError = null;
+      await refreshState();
+      toast(`Connected to FreeLLMAPI · ${result.readyModels} of ${result.totalModels} models ready.`, "success");
+    },
   };
 }
 
