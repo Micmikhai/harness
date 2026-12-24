@@ -11,9 +11,10 @@ const INLINE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\n]+\*|_[^_\n]+_|\[[
 
 function inline(text, parent) {
   let last = 0;
-  let match;
-  INLINE.lastIndex = 0;
-  while ((match = INLINE.exec(text)) !== null) {
+  // matchAll works on its own copy of the regex. A plain shared /g regex would
+  // have its lastIndex reset by the recursive calls below for **bold** and
+  // *italic*, making the outer loop restart from zero forever.
+  for (const match of text.matchAll(INLINE)) {
     if (match.index > last) parent.append(document.createTextNode(text.slice(last, match.index)));
     const token = match[0];
     if (token.startsWith("`")) {
