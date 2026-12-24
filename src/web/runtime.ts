@@ -22,8 +22,9 @@ import { configSchema, errorMessage, loadConfig, saveConfig, type HarnessConfig 
 import { Gateway, type ChatProvider, type GatewayModel } from "../gateway/client.ts";
 import { GatewayError } from "../gateway/errors.ts";
 import type { SessionRow, SessionStore } from "../session/store.ts";
-import type { ApprovalDecision, ApprovalRequest } from "../tools/types.ts";
+import type { ApprovalDecision, ApprovalRequest, ToolResult } from "../tools/types.ts";
 import type { Mode, Usage } from "../types.ts";
+import { stripControl } from "../util/text.ts";
 import { buildEntries } from "./entries.ts";
 import { detectLocalGateway, readDesktopUnifiedKey } from "./local-gateway.ts";
 import type {
@@ -34,11 +35,36 @@ import type {
   UiSessionInfo,
   UiSessionSummary,
   UiStatePayload,
+  UiTeamMessage,
   UiTool,
 } from "./protocol.ts";
 
 const MAX_MESSAGE_CHARS = 50_000;
 const MAX_NOTICES = 20;
+const MAX_TEAM_MEMBERS = 64;
+const MAX_TEAM_NAME_CHARS = 24;
+const MAX_TEAM_MESSAGE_CHARS = 4_000;
+const MAX_TEAM_REPLY_CHARS = 8_000;
+const MAX_TEAM_FEED = 25;
+const TEAM_FEED_TEXT_CHARS = 600;
+const TEAM_FEED_REPLY_CHARS = 900;
+const CONSULT_MAX_STEPS = 6;
+const TEAM_ROLE_LABELS: Record<string, string> = {
+  lead: "Orchestrator",
+  researcher: "Researcher",
+  writer: "Writer",
+  analyst: "Analyst",
+  designer: "Designer",
+  engineer: "Engineer",
+  custom: "Teammate",
+};
+
+interface TeamMemberInfo {
+  id: string;
+  name: string;
+  roleId: string;
+  roleLabel: string;
+}
 
 /** Something a connected browser should hear about. */
 export type RuntimeEvent =
@@ -80,6 +106,30 @@ export function maskApiKey(key: string): string {
   return `${key.slice(0, 6)}…${key.slice(-4)}`;
 }
 
+/**
+ * True when a model id names one concrete model. Gateway routers such as
+ * "auto", "auto:coding" and "fusion" fan out to other models, so they do not
+ * count as a specific assignment for the Team line.
+ */
+export function isSpecificModel(model: string): boolean {
+  const value = model.trim();
+  if (value.length === 0 || value.length > 200) return false;
+  if (/\s/.test(value)) return false;
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(value)) return false;
+  return !/^(auto|fusion)(?::|$)/i.test(value);
+}
+
+function cleanTeamName(value: unknown): string {
+  if (typeof value !== "string") return "";
+  return stripControl(value).replace(/\s+/g, " ").trim().slice(0, MAX_TEAM_NAME_CHARS);
+}
+
+function clipText(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return `${text.slice(0, Math.max(0, max - 1))}…`;
+}
+
 /** A readable message for the browser; gateway errors are already friendly. */
 export function describeError(error: unknown): string {
   if (error instanceof GatewayError) return error.message;
@@ -106,6 +156,11 @@ export class WebRuntime {
   private controller: AbortController | null = null;
   private running = false;
   private compacting = false;
+  private teamBusy = false;
+  private teamPending = 0;
+  private teamController: AbortController | null = null;
+  private readonly teamMembers = new Map<string, TeamMemberInfo>();
+  private readonly activeConsults = new Set<string>();
 
   private pending: PendingApproval | null = null;
   private currentCallId: string | null = null;
@@ -202,6 +257,7 @@ export class WebRuntime {
     const live: UiLiveState = {
       running: this.running,
       compacting: this.compacting,
+      teamBusy: this.teamBusy,
       pendingApproval: this.pending ? { id: this.pending.id, request: this.pending.request } : null,
       notices: [...this.notices],
       error: this.liveError,
@@ -234,6 +290,8 @@ export class WebRuntime {
       ),
       entries: session ? buildEntries(this.store, session.id, { tools: this.liveTools, draft: this.draft }) : [],
       live,
+      teamAssignments: this.teamAssignmentMap(),
+      teamMessages: this.teamMessageFeed(),
     };
   }
 
@@ -270,6 +328,8 @@ export class WebRuntime {
         harnessHome: this.harnessHome,
         ask: (request, signal) => this.askApproval(request, signal),
         emit: (event) => this.onAgentEvent(this.sessionId, event),
+        teamPrompt: () => this.teamPromptFor(this.sessionId),
+        messageTeammate: (to, message, signal) => this.deliverTeammateMessage(this.sessionId, to, message, signal),
       });
     }
     return this.agent;
@@ -424,6 +484,7 @@ export class WebRuntime {
     if (!this.config) return fail(409, "Harness is not set up yet. Add your FreeLLMAPI details first.");
     if (this.running) return fail(409, "A turn is already running. Wait for it to finish or stop it first.");
     if (this.compacting) return fail(409, "The conversation is being compacted right now. Try again in a moment.");
+    if (this.teamBusy) return fail(409, "A teammate is answering on the Team line right now. Try again in a moment.");
 
     const agent = this.requireAgent();
     if (!agent) return fail(409, "Harness is not set up yet.");
@@ -461,16 +522,22 @@ export class WebRuntime {
   }
 
   abort(): WebResult {
-    if (!this.controller) return fail(409, "Nothing is running right now.");
-    this.controller.abort();
-    return { ok: true };
+    if (this.controller) {
+      this.controller.abort();
+      return { ok: true };
+    }
+    if (this.teamController) {
+      this.teamController.abort();
+      return { ok: true };
+    }
+    return fail(409, "Nothing is running right now.");
   }
 
   // --------------------------------------------------------- session / model
 
   setMode(mode: unknown): WebResult {
     if (mode !== "plan" && mode !== "build") return fail(400, 'mode must be "plan" or "build".');
-    if (this.running || this.compacting) return fail(409, "Stop the current turn before changing modes.");
+    if (this.running || this.compacting || this.teamBusy) return fail(409, "Stop the current work before changing modes.");
     const agent = this.requireAgent();
     if (!agent) return fail(409, "Harness is not set up yet.");
     agent.setMode(mode, "user");
@@ -486,10 +553,14 @@ export class WebRuntime {
     if (/\s/.test(name)) return fail(400, "Model names cannot contain spaces.");
     // eslint-disable-next-line no-control-regex
     if (/[\u0000-\u001f\u007f]/.test(name)) return fail(400, "Model names cannot contain control characters.");
-    if (this.running || this.compacting) return fail(409, "Stop the current turn before changing models.");
+    if (this.running || this.compacting || this.teamBusy) return fail(409, "Stop the current work before changing models.");
     const agent = this.requireAgent();
     if (!agent) return fail(409, "Harness is not set up yet.");
     agent.setModel(name);
+    // Choosing a concrete model also assigns this desk on the Team line;
+    // switching back to a router (auto / fusion) locks the line again.
+    if (isSpecificModel(name)) this.store.setTeamAssignment(this.sessionId, name);
+    else this.store.clearTeamAssignment(this.sessionId);
     this.broadcastState();
     return { ok: true };
   }
@@ -520,6 +591,7 @@ export class WebRuntime {
 
   newSession(input?: unknown): WebResult<{ sessionId: string }> {
     if (this.running || this.compacting) return fail(409, "Stop the current turn first.");
+    if (this.teamBusy) return fail(409, "Wait for the Team line reply before opening a new desk.");
 
     let mode: Mode = "build";
     if (input !== undefined && input !== null) {
@@ -543,6 +615,7 @@ export class WebRuntime {
   selectSession(id: unknown): WebResult<{ sessionId: string }> {
     if (typeof id !== "string" || id.length === 0) return fail(400, "A session id is required.");
     if (this.running || this.compacting) return fail(409, "Stop the current turn first.");
+    if (this.teamBusy) return fail(409, "Wait for the Team line reply before switching desks.");
     const session = this.store.getSession(id);
     if (!session || session.cwd !== this.cwd) return fail(404, "That session was not found in this folder.");
     this.switchTo(session.id);
@@ -562,6 +635,7 @@ export class WebRuntime {
     if (!this.config) return fail(409, "Harness is not set up yet.");
     if (this.running) return fail(409, "Wait for the current turn to finish first.");
     if (this.compacting) return fail(409, "The conversation is already being compacted.");
+    if (this.teamBusy) return fail(409, "Wait for the Team line reply first.");
     const agent = this.requireAgent();
     if (!agent) return fail(409, "Harness is not set up yet.");
 
@@ -599,6 +673,7 @@ export class WebRuntime {
     WebResult<{ undone: { restored: string[]; deleted: string[]; failed: { path: string; message: string }[] } | null }>
   > {
     if (this.running || this.compacting) return fail(409, "Stop the current turn before undoing.");
+    if (this.teamBusy) return fail(409, "Wait for the Team line reply before undoing.");
     const agent = this.requireAgent();
     if (!agent) return fail(409, "Harness is not set up yet.");
 
@@ -649,7 +724,7 @@ export class WebRuntime {
   }
 
   setup(input: unknown): WebResult {
-    if (this.running || this.compacting) return fail(409, "Stop the current turn first.");
+    if (this.running || this.compacting || this.teamBusy) return fail(409, "Stop the current turn first.");
 
     const raw = (input !== null && typeof input === "object" && !Array.isArray(input) ? input : {}) as Record<
       string,
@@ -702,7 +777,7 @@ export class WebRuntime {
   async connectLocal(
     input?: unknown,
   ): Promise<WebResult<{ baseUrl: string; model: string; readyModels: number; totalModels: number }>> {
-    if (this.running || this.compacting) return fail(409, "Stop the current turn first.");
+    if (this.running || this.compacting || this.teamBusy) return fail(409, "Stop the current turn first.");
 
     const raw = (input !== null && typeof input === "object" && !Array.isArray(input) ? input : {}) as Record<
       string,
@@ -785,6 +860,364 @@ export class WebRuntime {
     };
   }
 
+  // ------------------------------------------------------------- team line
+
+  /** Name and role of one teammate, from the roster the browser synced. */
+  private teamMemberFor(sessionId: string): TeamMemberInfo {
+    const synced = this.teamMembers.get(sessionId);
+    if (synced) return synced;
+    const session = this.store.getSession(sessionId);
+    const fallbackName = cleanTeamName(session?.title) || `Teammate ${sessionId.slice(0, 4)}`;
+    return { id: sessionId, name: fallbackName, roleId: "custom", roleLabel: TEAM_ROLE_LABELS.custom };
+  }
+
+  /** Remember the names and roles shown in the UI so prompts can use them. */
+  syncTeam(input: unknown): WebResult<{ members: number }> {
+    const raw = (input !== null && typeof input === "object" && !Array.isArray(input) ? input : {}) as Record<
+      string,
+      unknown
+    >;
+    if (!Array.isArray(raw.members)) return fail(400, "Team members must be a list.");
+    if (raw.members.length > MAX_TEAM_MEMBERS) {
+      return fail(400, `A floor can hold at most ${MAX_TEAM_MEMBERS} teammates.`);
+    }
+    const next = new Map<string, TeamMemberInfo>();
+    for (const item of raw.members) {
+      if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
+      const row = item as Record<string, unknown>;
+      if (typeof row.id !== "string" || row.id.length === 0 || row.id.length > 100) continue;
+      const session = this.store.getSession(row.id);
+      if (!session || session.cwd !== this.cwd) continue;
+      const name = cleanTeamName(row.name) || this.teamMemberFor(row.id).name;
+      const roleId =
+        typeof row.roleId === "string" && Object.hasOwn(TEAM_ROLE_LABELS, row.roleId) ? row.roleId : "custom";
+      next.set(row.id, { id: row.id, name, roleId, roleLabel: TEAM_ROLE_LABELS[roleId] });
+    }
+    this.teamMembers.clear();
+    for (const [id, member] of next) this.teamMembers.set(id, member);
+    return { ok: true, members: next.size };
+  }
+
+  /**
+   * The specific model assigned to one desk, or null when the Team line is
+   * locked. Routers (auto, auto:coding, fusion…) never count.
+   */
+  private assignedTeamModel(sessionId: string): string | null {
+    const session = this.store.getSession(sessionId);
+    if (!session || session.cwd !== this.cwd) return null;
+    const row = this.store.getTeamAssignment(sessionId);
+    if (!row || !isSpecificModel(row.model)) return null;
+    if (row.model !== session.model) return null;
+    return row.model;
+  }
+
+  private teamLockReason(sessionId: string, self: boolean): string {
+    const member = this.teamMemberFor(sessionId);
+    return self
+      ? "Your desk needs one specific model assigned before the Team line works (routers like auto or fusion do not count)"
+      : `${member.name}'s desk needs one specific model assigned before the Team line works (routers like auto or fusion do not count)`;
+  }
+
+  private teamAssignmentMap(): Record<string, string> {
+    const map: Record<string, string> = {};
+    for (const row of this.store.listTeamAssignments()) {
+      const model = this.assignedTeamModel(row.sessionId);
+      if (model) map[row.sessionId] = model;
+    }
+    return map;
+  }
+
+  private teamMessageFeed(): UiTeamMessage[] {
+    return this.store.listTeamMessages(MAX_TEAM_FEED).map((row) => ({
+      id: row.id,
+      fromId: row.fromId,
+      fromName: row.fromName,
+      fromModel: row.fromModel,
+      toId: row.toId,
+      toName: row.toName,
+      toModel: row.toModel,
+      text: clipText(row.body, TEAM_FEED_TEXT_CHARS),
+      reply: clipText(row.reply, TEAM_FEED_REPLY_CHARS),
+      at: row.createdAt,
+    }));
+  }
+
+  /** Assign (or clear) the specific model that unlocks one desk's Team line. */
+  assignTeamModel(input: unknown): WebResult<{ sessionId: string; model: string | null }> {
+    const raw = (input !== null && typeof input === "object" && !Array.isArray(input) ? input : {}) as Record<
+      string,
+      unknown
+    >;
+    const sessionId = typeof raw.sessionId === "string" && raw.sessionId.length > 0 ? raw.sessionId : this.sessionId;
+    if (sessionId.length > 100) return fail(400, "A valid session id is required.");
+    if (this.running || this.compacting || this.teamBusy) {
+      return fail(409, "Stop the current work before changing the Team line.");
+    }
+    const session = this.store.getSession(sessionId);
+    if (!session || session.cwd !== this.cwd) return fail(404, "That desk was not found on this floor.");
+
+    const rawModel = raw.model;
+    const clearing =
+      rawModel === null ||
+      rawModel === undefined ||
+      (typeof rawModel === "string" && rawModel.trim() === "");
+    if (clearing) {
+      this.store.clearTeamAssignment(sessionId);
+      this.broadcastState();
+      return { ok: true, sessionId, model: null };
+    }
+    if (typeof rawModel !== "string") return fail(400, "Choose a model first.");
+    const name = rawModel.trim();
+    if (name.length > 200) return fail(400, "That model name is too long.");
+    if (/\s/.test(name)) return fail(400, "Model names cannot contain spaces.");
+    // eslint-disable-next-line no-control-regex
+    if (/[\u0000-\u001f\u007f]/.test(name)) return fail(400, "Model names cannot contain control characters.");
+    if (!isSpecificModel(name)) {
+      return fail(
+        400,
+        "Routers like auto, auto:coding and fusion cannot be assigned for the Team line. Choose one specific model instead.",
+      );
+    }
+    this.store.setTeamAssignment(sessionId, name);
+    this.store.updateSession(sessionId, { model: name });
+    if (sessionId === this.sessionId && this.agent) this.agent.setModel(name);
+    this.broadcastState();
+    return { ok: true, sessionId, model: name };
+  }
+
+  /** Build the system-prompt section that explains the Team line to a model. */
+  private teamPromptFor(sessionId: string): string {
+    const self = this.teamMemberFor(sessionId);
+    const session = this.store.getSession(sessionId);
+    if (!session) return "";
+    const assigned = this.assignedTeamModel(sessionId);
+    const others = this.store.listSessionsForCwd(this.cwd, 200).filter((row) => row.id !== sessionId);
+    const lines = [
+      "## The Team line",
+      `You are ${self.name} (${self.roleLabel}) at your desk in this office, working on model ${session.model}.`,
+      assigned
+        ? `Your desk has the specific model ${assigned} assigned, so the Team line is open for you.`
+        : "The Team line is locked for you right now: the user must assign one specific model to your desk first (routers like auto or fusion do not count). If the user asks you to message a teammate, explain that your desk needs a specific model assigned.",
+    ];
+    if (others.length > 0) {
+      lines.push("Teammates in this office (each is a separate Harness session with its own model and memory):");
+      for (const other of others.slice(0, 30)) {
+        const member = this.teamMemberFor(other.id);
+        const open = this.assignedTeamModel(other.id) !== null;
+        lines.push(
+          `- ${member.name} (${member.roleLabel}): model ${other.model}; ${
+            open ? "Team line open" : "no specific model assigned yet (Team line locked)"
+          }.`,
+        );
+      }
+    }
+    if (assigned) {
+      lines.push(
+        "To talk to a teammate, call the message_teammate tool with their name in \"to\" and a clear, self-contained \"message\". " +
+          "Their reply comes back as the tool result. Only message a teammate when another model's view or help genuinely adds value, " +
+          "and only when their Team line is open. A consulted teammate can only read the project (read, glob, grep); they cannot change files or run commands.",
+      );
+    }
+    return lines.join("\n");
+  }
+
+  private findTeammate(
+    to: string,
+  ): { ok: true; session: SessionRow } | { ok: false; status: number; error: string } {
+    const wanted = to.trim();
+    if (wanted.length === 0) return { ok: false, status: 400, error: "Say which teammate you want to message." };
+    if (wanted.length > 120) return { ok: false, status: 400, error: "That teammate name is too long." };
+    const sessions = this.store.listSessionsForCwd(this.cwd, 200);
+    const byId = sessions.find((row) => row.id === wanted);
+    if (byId) return { ok: true, session: byId };
+    const needle = wanted.toLowerCase();
+    const matches = sessions.filter((row) => this.teamMemberFor(row.id).name.toLowerCase() === needle);
+    if (matches.length === 0) {
+      const names = sessions
+        .map((row) => this.teamMemberFor(row.id).name)
+        .slice(0, 8)
+        .join(", ");
+      return {
+        ok: false,
+        status: 404,
+        error: `No teammate called "${clipText(wanted, 40)}" is on this floor.${names ? ` Try one of: ${names}.` : ""}`,
+      };
+    }
+    if (matches.length > 1) {
+      return {
+        ok: false,
+        status: 400,
+        error: `More than one teammate is called "${clipText(wanted, 40)}". Use their desk id instead.`,
+      };
+    }
+    return { ok: true, session: matches[0] };
+  }
+
+  /**
+   * Deliver one Team line message: run the recipient's own session read-only
+   * on its assigned model, store the exchange, and return the reply text.
+   */
+  private async deliverTeammateMessage(
+    fromSessionId: string,
+    toRaw: string,
+    messageRaw: string,
+    signal: AbortSignal,
+  ): Promise<ToolResult> {
+    const config = this.config;
+    const provider = this.provider;
+    if (!config || !provider) {
+      return { ok: false, content: "Harness is not set up yet — the Team line is unavailable." };
+    }
+    const fromSession = this.store.getSession(fromSessionId);
+    if (!fromSession || fromSession.cwd !== this.cwd) {
+      return { ok: false, content: "Your desk was not found on this floor." };
+    }
+    const message = typeof messageRaw === "string" ? messageRaw.trim() : "";
+    if (message.length === 0) return { ok: false, content: "Write a message for your teammate first." };
+    if (message.length > MAX_TEAM_MESSAGE_CHARS) {
+      return {
+        ok: false,
+        content: `That message is too long for the Team line (limit ${MAX_TEAM_MESSAGE_CHARS} characters).`,
+      };
+    }
+    const fromModel = this.assignedTeamModel(fromSessionId);
+    if (!fromModel) return { ok: false, content: `${this.teamLockReason(fromSessionId, true)}.` };
+
+    const to = this.findTeammate(toRaw);
+    if (!to.ok) return { ok: false, content: to.error };
+    if (to.session.id === fromSessionId) {
+      return { ok: false, content: "You cannot message yourself — pick another teammate." };
+    }
+    const toModel = this.assignedTeamModel(to.session.id);
+    if (!toModel) return { ok: false, content: `${this.teamLockReason(to.session.id, false)}.` };
+
+    if (this.activeConsults.has(fromSessionId) || this.activeConsults.has(to.session.id)) {
+      return { ok: false, content: "The Team line is busy right now. Try again in a moment." };
+    }
+
+    const fromMember = this.teamMemberFor(fromSessionId);
+    const toMember = this.teamMemberFor(to.session.id);
+    const toSessionId = to.session.id;
+
+    this.activeConsults.add(fromSessionId);
+    this.activeConsults.add(toSessionId);
+    this.teamPending += 1;
+    this.teamBusy = true;
+    this.broadcastState();
+
+    try {
+      const recipient = new Agent({
+        provider,
+        store: this.store,
+        config,
+        sessionId: toSessionId,
+        cwd: this.cwd,
+        harnessHome: this.harnessHome,
+        // A consulted teammate is read-only, so no approval should ever be
+        // needed; denying here guarantees it can never pop a dialog mid-turn.
+        ask: () => Promise.resolve("deny"),
+        emit: () => {},
+        consult: true,
+        consultNote:
+          `${fromMember.name} (${fromMember.roleLabel}, model ${fromModel}) sent you this message over the Team line. ` +
+          "You are helping another teammate working in the same project folder.",
+        maxSteps: Math.min(CONSULT_MAX_STEPS, config.maxSteps),
+      });
+      const before = this.store.getMessages(toSessionId).at(-1)?.id ?? 0;
+      const sent = `Team line message from ${fromMember.name} (${fromMember.roleLabel}, model ${fromModel}):\n\n${message}`;
+      const turn = await recipient.runTurn(sent, signal);
+      if (signal.aborted || turn.reason === "aborted") {
+        return { ok: false, content: "The Team line message was stopped before a reply came back." };
+      }
+      const fresh = this.store
+        .getMessages(toSessionId, before)
+        .filter((item) => item.role === "assistant" && item.content.trim().length > 0);
+      const replyRaw = (fresh.at(-1)?.content ?? "").trim();
+      const reply =
+        replyRaw.length > 0 ? clipText(replyRaw, MAX_TEAM_REPLY_CHARS) : "(No reply text came back.)";
+      this.store.addTeamMessage({
+        fromId: fromSessionId,
+        fromName: fromMember.name,
+        fromModel,
+        toId: toSessionId,
+        toName: toMember.name,
+        toModel,
+        body: message,
+        reply,
+      });
+      this.broadcastState();
+      return {
+        ok: true,
+        content: reply,
+        summary: `Heard back from ${toMember.name} (${toModel})`,
+      };
+    } catch (error) {
+      return { ok: false, content: `The Team line could not reach ${toMember.name}: ${describeError(error)}` };
+    } finally {
+      this.activeConsults.delete(fromSessionId);
+      this.activeConsults.delete(toSessionId);
+      this.teamPending = Math.max(0, this.teamPending - 1);
+      this.teamBusy = this.teamPending > 0;
+      this.broadcastState();
+    }
+  }
+
+  /** Browser action: the open desk messages another teammate's model. */
+  async sendTeamMessage(
+    input: unknown,
+  ): Promise<WebResult<{ reply: string; messageId: number; from: string; to: string }>> {
+    const raw = (input !== null && typeof input === "object" && !Array.isArray(input) ? input : {}) as Record<
+      string,
+      unknown
+    >;
+    if (!this.config) return fail(409, "Harness is not set up yet. Add your FreeLLMAPI details first.");
+    if (this.running) return fail(409, "Wait for the current turn to finish before using the Team line.");
+    if (this.compacting) return fail(409, "The conversation is being compacted right now. Try again in a moment.");
+    if (this.teamBusy) return fail(409, "A Team line call is already in progress. Try again in a moment.");
+
+    const toRaw = typeof raw.to === "string" ? raw.to.trim() : "";
+    if (toRaw.length === 0) return fail(400, "Choose a teammate to message.");
+    if (toRaw.length > 120) return fail(400, "That teammate name is too long.");
+    const message = typeof raw.message === "string" ? raw.message.trim() : "";
+    if (message.length === 0) return fail(400, "Write a message first.");
+    if (message.length > MAX_TEAM_MESSAGE_CHARS) {
+      return fail(400, `That message is too long (limit ${MAX_TEAM_MESSAGE_CHARS} characters).`);
+    }
+    const fromSession = this.store.getSession(this.sessionId);
+    if (!fromSession || fromSession.cwd !== this.cwd) return fail(409, "Your desk is not ready yet.");
+    if (!this.assignedTeamModel(this.sessionId)) {
+      return fail(409, `${this.teamLockReason(this.sessionId, true)}.`);
+    }
+    const found = this.findTeammate(toRaw);
+    if (!found.ok) return fail(found.status, found.error);
+    if (found.session.id === this.sessionId) {
+      return fail(400, "Switch to another desk to message that teammate.");
+    }
+    if (!this.assignedTeamModel(found.session.id)) {
+      return fail(409, `${this.teamLockReason(found.session.id, false)}.`);
+    }
+
+    const controller = new AbortController();
+    this.teamController = controller;
+    let result: ToolResult;
+    try {
+      result = await this.deliverTeammateMessage(this.sessionId, found.session.id, message, controller.signal);
+    } finally {
+      if (this.teamController === controller) this.teamController = null;
+    }
+    if (!result.ok) {
+      return fail(controller.signal.aborted ? 409 : 502, result.content);
+    }
+    const latest = this.store.listTeamMessages(1)[0];
+    return {
+      ok: true,
+      reply: result.content,
+      messageId: latest ? latest.id : 0,
+      from: this.teamMemberFor(this.sessionId).name,
+      to: this.teamMemberFor(found.session.id).name,
+    };
+  }
+
   // -------------------------------------------------------------- shutdown
 
   /** Stop anything running and drop browser listeners. Used on Ctrl+C. */
@@ -795,6 +1228,7 @@ export class WebRuntime {
       pending.resolve("deny");
     }
     this.controller?.abort();
+    this.teamController?.abort();
     this.listeners.clear();
   }
 

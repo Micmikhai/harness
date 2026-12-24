@@ -269,22 +269,84 @@ export function buildOfficeTab(ctx) {
     el("button", { class: "btn soft small", type: "button", disabled: data.live.running || data.live.compacting, onClick: actions.reconnectLocal },
       icon("rotate", 13), el("span", { text: "Reconnect FreeLLMAPI" }))));
 
+  const assignments = data.teamAssignments || {};
+  const list = orderedSessions;
+  const openCount = list.filter((item) => Boolean(assignments[item.id])).length;
+
   frag.append(el("div", { class: "team-section-head" },
     el("h3", { text: "People on the floor" }),
-    el("button", { class: "btn soft small", type: "button", disabled: data.live.running || data.live.compacting, onClick: actions.openHire },
+    el("button", { class: "btn soft small", type: "button", disabled: data.live.running || data.live.compacting || data.live.teamBusy, onClick: actions.openHire },
       icon("plus", 14), el("span", { text: "Hire teammate" }))));
 
-  frag.append(el("ul", { class: "team-list" }, orderedSessions.map((item) => {
+  frag.append(el("div", { class: `team-line-card${openCount > 0 ? " open" : ""}` },
+    el("div", { class: "team-line-head" },
+      el("span", { class: "team-line-icon", "aria-hidden": "true" }, icon("chat", 16)),
+      el("div", { class: "team-line-copy" },
+        el("strong", { text: "Team line" }),
+        el("p", { text: "Let teammates' models talk to each other. A desk joins the line only when one specific model is assigned to it — routers like auto, auto:coding or fusion do not count." })),
+      el("span", { class: `line-count${openCount > 0 ? " open" : ""}`, text: `${openCount}/${list.length} ready` }))));
+
+  frag.append(el("ul", { class: "team-list" }, list.map((item) => {
     const identity = identities[item.id];
     const active = session && item.id === session.id;
-    return el("li", { class: `team-row${active ? " active" : ""}` },
-      el("button", { class: "team-row-btn", type: "button", disabled: data.live.running || data.live.compacting, onClick: () => actions.selectSession(item.id) },
-        portrait(identity, 32),
-        el("span", { class: "team-row-main" },
-          el("strong", { text: identity.name }),
-          el("span", { text: `${rolePreset(identity.roleId).label} · ${relativeTime(item.updatedAt)}` })),
-        active ? el("span", { class: "you-pill", text: "At this desk" }) : icon("arrowUpRight", 14)));
+    const assigned = assignments[item.id] || null;
+    const busy = data.live.running || data.live.compacting || data.live.teamBusy;
+    const selectButton = el("button", { class: "team-row-btn", type: "button", disabled: busy, onClick: () => actions.selectSession(item.id) },
+      portrait(identity, 32),
+      el("span", { class: "team-row-main" },
+        el("strong", { text: identity.name }),
+        el("span", { text: `${rolePreset(identity.roleId).label} · ${relativeTime(item.updatedAt)}` })),
+      active ? el("span", { class: "you-pill", text: "At this desk" }) : icon("arrowUpRight", 14));
+    const badge = el("span", {
+      class: `line-badge${assigned ? " open" : ""}`,
+      title: assigned ? `Team line open on ${assigned}` : "Assign a specific model to open this desk on the Team line",
+    }, icon(assigned ? "check" : "key", 12), el("span", { text: assigned || "Team line locked" }));
+    const rowActions = el("div", { class: "team-row-actions" },
+      badge,
+      el("div", { class: "team-row-buttons" },
+        el("button", {
+          class: "btn soft small", type: "button", disabled: busy,
+          title: assigned ? `Change ${identity.name}'s assigned model` : `Assign a specific model to ${identity.name}'s desk`,
+          onClick: () => actions.assignModel(item.id),
+        }, icon("sparkles", 13), el("span", { text: assigned ? "Change" : "Assign model" })),
+        assigned ? el("button", {
+          class: "btn ghost small", type: "button", disabled: busy,
+          title: `Clear ${identity.name}'s assignment and lock their Team line again`,
+          onClick: () => actions.clearAssignment(item.id),
+        }, el("span", { text: "Clear" })) : null,
+        el("button", {
+          class: "btn soft small", type: "button", disabled: busy || active,
+          title: active ? "Switch to another desk to message from it" : `Message ${identity.name} over the Team line`,
+          onClick: () => actions.messageTeammate(item.id),
+        }, icon("send", 13), el("span", { text: "Message" }))));
+    return el("li", { class: `team-row${active ? " active" : ""}` }, selectButton, rowActions);
   })));
+
+  const messages = Array.isArray(data.teamMessages) ? data.teamMessages : [];
+  frag.append(el("div", { class: "team-section-head" },
+    el("h3", { text: "Recent Team line calls" }),
+    messages.length ? el("span", { class: "count-pill", text: String(messages.length) }) : null));
+  if (messages.length === 0) {
+    frag.append(el("div", { class: "panel-empty team-feed-empty" },
+      icon("chat", 30),
+      el("h3", { text: "No teammate has called another yet" }),
+      el("p", { text: "Assign a specific model to two desks, then press Message on one of them — or ask a teammate in chat to consult someone else on the Team line." })));
+  } else {
+    frag.append(el("ul", { class: "team-feed" }, messages.map((msg) =>
+      el("li", { class: "team-msg" },
+        el("div", { class: "team-msg-head" },
+          el("span", { class: "team-msg-route" },
+            el("strong", { text: msg.fromName }),
+            el("span", { class: "team-msg-model", text: msg.fromModel, title: msg.fromModel }),
+            icon("arrowUpRight", 13),
+            el("strong", { text: msg.toName }),
+            el("span", { class: "team-msg-model", text: msg.toModel, title: msg.toModel })),
+          el("time", { text: relativeTime(msg.at), title: fullTime(msg.at) })),
+        el("p", { class: "team-msg-body", text: msg.text }),
+        el("div", { class: "team-msg-reply" },
+          el("span", { class: "team-msg-reply-label", text: "Reply" }),
+          el("p", { text: msg.reply }))))));
+  }
 
   frag.append(el("p", { class: "fine-print", text: `Everything runs locally on 127.0.0.1. Agent tools are locked to ${data.cwd}; changes and commands still ask for your approval in Build mode.` }));
   return frag;

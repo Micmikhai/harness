@@ -9,7 +9,7 @@
      in the terminal and then kept in an HttpOnly, SameSite=Strict cookie
    - rejects requests whose Host is not localhost (blocks DNS rebinding) and
      cross-origin POSTs (blocks CSRF)
-   - serves four static files from src/web/public (no directory traversal)
+   - serves a whitelist of static files from src/web/public (no directory traversal)
    - exposes a small JSON API and one Server-Sent Events stream
    - never sends the FreeLLMAPI API key to the browser
 
@@ -367,6 +367,15 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
           return;
         case "/api/model":
           sendResult(res, runtime.setModel(value.model));
+          return;
+        case "/api/team/sync":
+          sendResult(res, runtime.syncTeam(value));
+          return;
+        case "/api/team/assign":
+          sendResult(res, runtime.assignTeamModel(value));
+          return;
+        case "/api/team/message":
+          sendResult(res, await runtime.sendTeamMessage(value));
           return;
         case "/api/session/new":
           sendResult(res, runtime.newSession(value));

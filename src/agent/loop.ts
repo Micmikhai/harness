@@ -41,8 +41,23 @@ import { GatewayError } from "../gateway/errors.ts";
 import type { SessionRow, SessionStore, ToolCallStatus } from "../session/store.ts";
 import { titleFromText } from "../session/store.ts";
 import { PathError } from "../tools/paths.ts";
-import { getTool, parseToolArguments, toolDefinitionsForMode, toolsForMode, validateToolArguments } from "../tools/registry.ts";
-import { ToolError, type ApprovalAsker, type ModeSwitchResult, type ToolContext, type ToolResult } from "../tools/types.ts";
+import {
+  CONSULT_TOOL_NAMES,
+  getTool,
+  parseToolArguments,
+  toolDefinitionsForTools,
+  toolsForMode,
+  toolsForNames,
+  validateToolArguments,
+} from "../tools/registry.ts";
+import {
+  ToolError,
+  type ApprovalAsker,
+  type ModeSwitchResult,
+  type ToolContext,
+  type ToolResult,
+  type ToolSpec,
+} from "../tools/types.ts";
 import type { Mode, TodoItem, ToolCall, Usage } from "../types.ts";
 import { formatBytes, oneLine } from "../util/text.ts";
 import { compactConversation, type CompactResult } from "./compact.ts";
@@ -67,6 +82,16 @@ export interface AgentOptions {
   ask: ApprovalAsker;
   /** Receives progress events for the UI. */
   emit: (event: AgentEvent) => void;
+  /** Extra system-prompt section describing the office team and Team line state. */
+  teamPrompt?: () => string;
+  /** Team line delivery: ask another teammate's model and return its reply. */
+  messageTeammate?: (to: string, message: string, signal: AbortSignal) => Promise<ToolResult>;
+  /** True when this turn is a read-only answer to another teammate's message. */
+  consult?: boolean;
+  /** Extra context added to the prompt during a consultation. */
+  consultNote?: string;
+  /** Optional cap on model-call steps for this agent (defaults to config.maxSteps). */
+  maxSteps?: number;
 }
 
 export class Agent {
@@ -85,6 +110,11 @@ export class Agent {
   private readonly harnessHome: string;
   private readonly readFiles = new Set<string>();
   private readonly todos: TodoItem[];
+  private readonly teamPrompt?: () => string;
+  private readonly messageTeammate?: (to: string, message: string, signal: AbortSignal) => Promise<ToolResult>;
+  private readonly consult: boolean;
+  private readonly consultNote?: string;
+  private readonly maxSteps: number;
   private agentsFiles: AgentsFile[] | null = null;
 
   constructor(options: AgentOptions) {
@@ -99,10 +129,26 @@ export class Agent {
     this.harnessHome = options.harnessHome;
     this.ask = options.ask;
     this.emit = options.emit;
+    this.teamPrompt = options.teamPrompt;
+    this.messageTeammate = options.messageTeammate;
+    this.consult = Boolean(options.consult);
+    this.consultNote = options.consultNote;
+    this.maxSteps = Math.max(1, Math.min(options.maxSteps ?? options.config.maxSteps, options.config.maxSteps));
     this.model = session.model;
     this.mode = session.mode;
     this.todos = [...session.todos];
     this.gate = new PermissionGate({ mode: this.mode, ask: options.ask });
+  }
+
+  /** Tools this agent can currently offer the model. */
+  private availableTools(): ToolSpec[] {
+    if (this.consult) return toolsForNames(CONSULT_TOOL_NAMES);
+    const tools = toolsForMode(this.mode);
+    if (this.messageTeammate) {
+      const teammate = getTool("message_teammate");
+      if (teammate) tools.push(teammate);
+    }
+    return tools;
   }
 
   // ------------------------------------------------------------ simple state
@@ -191,6 +237,9 @@ export class Agent {
       getMode: () => this.mode,
       switchMode: (target, reason) => this.switchMode(target, reason, signal),
       snapshotFile: (abs) => this.snapshotFile(abs, turnId),
+      ...(this.messageTeammate && !this.consult
+        ? { messageTeammate: (to: string, message: string) => this.messageTeammate!(to, message, signal) }
+        : {}),
     };
 
     const finish = (reason: TurnEndReason): TurnResult => {
@@ -207,7 +256,7 @@ export class Agent {
       return result;
     };
 
-    for (let step = 1; step <= this.config.maxSteps; step++) {
+    for (let step = 1; step <= this.maxSteps; step++) {
       if (signal.aborted) return finish("aborted");
       steps = step;
       this.emit({ type: "step_start", step });
@@ -241,7 +290,7 @@ export class Agent {
         reply = await this.provider.streamChat({
           model: this.model,
           messages: context.messages,
-          tools: toolDefinitionsForMode(this.mode),
+          tools: toolDefinitionsForTools(this.availableTools()),
           temperature: this.config.temperature,
           signal,
           onText: (text) => this.emit({ type: "text_delta", text }),
@@ -314,7 +363,7 @@ export class Agent {
       type: "notice",
       level: "warn",
       message:
-        `Reached the step limit (${this.config.maxSteps} model calls) for this turn. ` +
+        `Reached the step limit (${this.maxSteps} model calls) for this turn. ` +
         'Type "continue" to let the agent keep going, or raise maxSteps in ~/.harness/config.json.',
     });
     return finish("step_limit");
@@ -353,7 +402,7 @@ export class Agent {
       return finishWith(
         {
           ok: false,
-          content: `Unknown tool "${call.name}". Available tools: ${toolsForMode(this.mode)
+          content: `Unknown tool "${call.name}". Available tools: ${this.availableTools()
             .map((item) => item.name)
             .join(", ")}.`,
         },
@@ -361,11 +410,30 @@ export class Agent {
       );
     }
 
-    if (!toolsForMode(this.mode).some((item) => item.name === tool.name)) {
+    if (!this.availableTools().some((item) => item.name === tool.name)) {
+      if (this.consult) {
+        return finishWith(
+          {
+            ok: false,
+            content:
+              "This is a read-only Team line consultation. Only read, glob and grep are available — " +
+              "you cannot change files or run commands. Reply with what you found.",
+          },
+          "blocked",
+        );
+      }
+      if (tool.name === "message_teammate") {
+        return finishWith(
+          { ok: false, content: "The Team line is not available in this Harness session." },
+          "blocked",
+        );
+      }
       return finishWith(
         {
           ok: false,
-          content: `The ${tool.name} tool is not available in PLAN mode. Only read, glob, grep, todowrite and switch_mode can be used while planning. Stay read-only, or call switch_mode with mode "build" when the user asks to implement.`,
+          content: `The ${tool.name} tool is not available in ${this.mode.toUpperCase()} mode. Only ${this.availableTools()
+            .map((item) => item.name)
+            .join(", ")} can be used right now. Stay within the allowed tools, or call switch_mode when the user asks to change modes.`,
         },
         "blocked",
       );
@@ -489,20 +557,38 @@ export class Agent {
   private buildPrompt(session: SessionRow): string {
     const base = buildSystemPrompt({
       cwd: this.cwd,
-      mode: this.mode,
+      mode: this.consult ? "plan" : this.mode,
       model: this.model,
       config: this.config,
-      todos: session.todos,
+      todos: this.consult ? [] : session.todos,
       agentsFiles: this.agentsFiles ?? [],
     });
+    const extras: string[] = [base];
+    if (this.consult) {
+      extras.push(
+        [
+          "## Team line consultation (read-only)",
+          this.consultNote ?? "Another teammate is asking for your help through the Team line.",
+          "You can inspect the project with read, glob and grep only — you cannot edit files, run commands or message anyone else. " +
+            "When you are ready, reply directly with a clear, concise answer; your reply is sent back to the teammate as a tool result.",
+        ].join("\n"),
+      );
+    } else if (this.teamPrompt) {
+      try {
+        const section = this.teamPrompt().trim();
+        if (section.length > 0) extras.push(section);
+      } catch {
+        // A prompt hint must never break a turn.
+      }
+    }
     if (session.summary && session.summary.trim().length > 0) {
-      return (
-        `${base}\n\n## Summary of earlier conversation\n` +
-        "(Older messages were compacted into this summary. The messages that follow continue after it.)\n" +
-        session.summary.trim()
+      extras.push(
+        "## Summary of earlier conversation\n" +
+          "(Older messages were compacted into this summary. The messages that follow continue after it.)\n" +
+          session.summary.trim(),
       );
     }
-    return base;
+    return extras.join("\n\n");
   }
 }
 
@@ -544,6 +630,10 @@ export function describeToolCall(name: string, rawArguments: string): string {
     case "switch_mode": {
       const mode = str("mode");
       return mode ? `switch to ${mode} mode` : "switch mode";
+    }
+    case "message_teammate": {
+      const to = str("to");
+      return to ? `message ${oneLine(to, 40)}` : "message teammate";
     }
     default:
       return name;

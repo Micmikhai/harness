@@ -96,6 +96,23 @@ function writeCall(id = "call-write", file = "note.txt", content = "hello from t
   return { toolCalls: [call(id, "write", { filePath: file, content })] };
 }
 
+/** Two real sessions on the floor, named Nova and Milo, with two desks. */
+function twoDesks(harness: Harness): { nova: string; milo: string } {
+  const nova = harness.runtime.state().session!.id;
+  const created = harness.runtime.newSession({ mode: "build" });
+  assert.equal(created.ok, true, created.ok ? "" : created.error);
+  if (!created.ok) throw new Error("could not create the second desk");
+  const milo = created.sessionId;
+  const synced = harness.runtime.syncTeam({
+    members: [
+      { id: nova, name: "Nova", roleId: "lead" },
+      { id: milo, name: "Milo", roleId: "researcher" },
+    ],
+  });
+  assert.equal(synced.ok, true, synced.ok ? "" : synced.error);
+  return { nova, milo };
+}
+
 // ------------------------------------------------------------- web runtime
 
 describe("web runtime", () => {
@@ -369,6 +386,264 @@ describe("web runtime", () => {
     }
   });
 
+  test("only specific, assigned models unlock the Team line and assignments persist", () => {
+    const harness = makeHarness();
+    try {
+      const { nova, milo } = twoDesks(harness);
+      // The new desk (Milo) is active right now.
+      assert.equal(harness.runtime.state().session?.id, milo);
+
+      // Routers are explicitly rejected: they fan out to other models.
+      for (const router of ["auto", "auto:coding", "fusion", "AUTO"]) {
+        const rejected = harness.runtime.assignTeamModel({ sessionId: milo, model: router });
+        assert.equal(rejected.ok, false, `${router} must not count as a specific model`);
+        if (!rejected.ok) {
+          assert.equal(rejected.status, 400);
+          assert.match(rejected.error, /router/i);
+        }
+      }
+      assert.equal(harness.store.getTeamAssignment(milo), null);
+
+      const assigned = harness.runtime.assignTeamModel({ sessionId: milo, model: "mock-reasoner" });
+      assert.equal(assigned.ok, true, assigned.ok ? "" : assigned.error);
+      assert.equal(harness.store.getTeamAssignment(milo)?.model, "mock-reasoner");
+      assert.equal(harness.store.getSession(milo)?.model, "mock-reasoner");
+      assert.equal(harness.runtime.state().teamAssignments[milo], "mock-reasoner");
+      assert.equal(harness.runtime.state().session?.model, "mock-reasoner");
+
+      // Changing a desk's model through the normal picker keeps the assignment in sync.
+      assert.equal(harness.runtime.setModel("mock-coder").ok, true);
+      assert.equal(harness.runtime.state().teamAssignments[milo], "mock-coder");
+      assert.equal(harness.runtime.setModel("auto").ok, true);
+      assert.equal(harness.runtime.state().teamAssignments[milo], undefined);
+      assert.equal(harness.store.getTeamAssignment(milo), null);
+
+      // Clearing works and leaves the desk's working model alone.
+      harness.runtime.assignTeamModel({ sessionId: milo, model: "mock-coder" });
+      const cleared = harness.runtime.assignTeamModel({ sessionId: milo, model: "" });
+      assert.equal(cleared.ok, true);
+      assert.equal(harness.runtime.state().teamAssignments[milo], undefined);
+      assert.equal(harness.store.getSession(milo)?.model, "mock-coder");
+
+      // Names are sanitised and only real sessions in this folder are kept.
+      const synced = harness.runtime.syncTeam({
+        members: [
+          { id: nova, name: "  Nova\u0007  ", roleId: "lead" },
+          { id: milo, name: "Milo", roleId: "researcher" },
+          { id: "not-a-real-session", name: "Ghost", roleId: "custom" },
+        ],
+      });
+      assert.equal(synced.ok, true);
+      if (synced.ok) assert.equal(synced.members, 2);
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  test("the Team line requires assigned specific models on both desks", async () => {
+    const harness = makeHarness({ replies: [{ text: "Milo checked the tests; all green." }] });
+    try {
+      const { nova, milo } = twoDesks(harness);
+      // Milo is active; switch to Nova's desk to send from Nova.
+      assert.equal(harness.runtime.selectSession(nova).ok, true);
+
+      const unassignedSender = await harness.runtime.sendTeamMessage({ to: "Milo", message: "Can you check the tests?" });
+      assert.equal(unassignedSender.ok, false);
+      if (!unassignedSender.ok) {
+        assert.equal(unassignedSender.status, 409);
+        assert.match(unassignedSender.error, /specific model/i);
+      }
+      assert.equal(harness.provider.requests.length, 0, "no model should be called while locked");
+
+      assert.equal(harness.runtime.assignTeamModel({ sessionId: nova, model: "mock-coder" }).ok, true);
+      const unassignedRecipient = await harness.runtime.sendTeamMessage({ to: "Milo", message: "Can you check the tests?" });
+      assert.equal(unassignedRecipient.ok, false);
+      if (!unassignedRecipient.ok) {
+        assert.equal(unassignedRecipient.status, 409);
+        assert.match(unassignedRecipient.error, /Milo's desk needs one specific model/i);
+      }
+      assert.equal(harness.provider.requests.length, 0);
+
+      assert.equal(harness.runtime.assignTeamModel({ sessionId: milo, model: "mock-reasoner" }).ok, true);
+      const sent = await harness.runtime.sendTeamMessage({ to: "Milo", message: "Can you check the tests?" });
+      assert.equal(sent.ok, true, sent.ok ? "" : sent.error);
+      if (!sent.ok) return;
+      assert.equal(sent.from, "Nova");
+      assert.equal(sent.to, "Milo");
+      assert.match(sent.reply, /all green/);
+
+      // The recipient answered on its own assigned model, read-only.
+      assert.equal(harness.provider.requests.length, 1);
+      const consultRequest = harness.provider.requests[0];
+      assert.equal(consultRequest.model, "mock-reasoner");
+      const consultTools = (consultRequest.tools ?? []).map((definition) => definition.function.name);
+      assert.deepEqual(consultTools, ["read", "glob", "grep"]);
+      assert.match(consultRequest.messages[0].content, /Team line consultation \(read-only\)/);
+      assert.match(
+        consultRequest.messages[consultRequest.messages.length - 1].content,
+        /Team line message from Nova[\s\S]*Can you check the tests\?/,
+      );
+
+      const state = harness.runtime.state();
+      assert.equal(state.teamMessages.length, 1);
+      assert.equal(state.teamMessages[0].fromName, "Nova");
+      assert.equal(state.teamMessages[0].fromModel, "mock-coder");
+      assert.equal(state.teamMessages[0].toName, "Milo");
+      assert.equal(state.teamMessages[0].toModel, "mock-reasoner");
+      assert.equal(state.teamMessages[0].text, "Can you check the tests?");
+      assert.match(state.teamMessages[0].reply, /all green/);
+      assert.equal(harness.store.listTeamMessages(5).length, 1);
+      // The exchange is recorded in Milo's real transcript.
+      const miloMessages = harness.store.getMessages(milo);
+      assert.equal(miloMessages[0].role, "user");
+      assert.match(miloMessages[0].content, /Team line message from Nova/);
+      assert.equal(miloMessages[1].role, "assistant");
+      assert.match(miloMessages[1].content, /all green/);
+
+      // Bad inputs and unknown teammates are refused clearly.
+      assert.equal((await harness.runtime.sendTeamMessage({ to: "Milo", message: "   " })).ok, false);
+      const missing = await harness.runtime.sendTeamMessage({ to: "Nobody", message: "hello" });
+      assert.equal(missing.ok, false);
+      if (!missing.ok) assert.equal(missing.status, 404);
+      const self = await harness.runtime.sendTeamMessage({ to: "Nova", message: "hello me" });
+      assert.equal(self.ok, false);
+      if (!self.ok) assert.equal(self.status, 400);
+
+      // Switching the sender to a router locks the line again.
+      assert.equal(harness.runtime.setModel("auto").ok, true);
+      const relocked = await harness.runtime.sendTeamMessage({ to: milo, message: "still there?" });
+      assert.equal(relocked.ok, false);
+      if (!relocked.ok) assert.equal(relocked.status, 409);
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  test("the Team line reports busy and blocks competing actions until done", async () => {
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const harness = makeHarness({
+      replies: [async () => { await gate; return { text: "Held reply from Milo." }; }],
+    });
+    try {
+      const { nova, milo } = twoDesks(harness);
+      assert.equal(harness.runtime.assignTeamModel({ sessionId: nova, model: "mock-coder" }).ok, true);
+      assert.equal(harness.runtime.assignTeamModel({ sessionId: milo, model: "mock-reasoner" }).ok, true);
+      assert.equal(harness.runtime.selectSession(nova).ok, true);
+
+      const pending = harness.runtime.sendTeamMessage({ to: milo, message: "Hold the line please." });
+      await waitFor(() => harness.runtime.state().live.teamBusy, "the Team line to report busy");
+      const busyState = harness.runtime.state();
+      assert.equal(busyState.live.teamBusy, true);
+      assert.equal(busyState.live.running, false);
+
+      const mode = harness.runtime.setMode("plan");
+      assert.equal(mode.ok, false);
+      if (!mode.ok) assert.equal(mode.status, 409);
+      assert.equal(harness.runtime.setModel("mock-reasoner").ok, false);
+      assert.equal(harness.runtime.newSession({ mode: "build" }).ok, false);
+      assert.equal(harness.runtime.selectSession(milo).ok, false);
+      assert.equal(harness.runtime.assignTeamModel({ sessionId: nova, model: "auto" }).ok, false);
+      const second = await harness.runtime.sendTeamMessage({ to: milo, message: "One more thing." });
+      assert.equal(second.ok, false);
+      if (!second.ok) assert.equal(second.status, 409);
+
+      release();
+      const done = await pending;
+      assert.equal(done.ok, true, done.ok ? "" : done.error);
+      const settled = harness.runtime.state();
+      assert.equal(settled.live.teamBusy, false);
+      assert.equal(settled.teamMessages.length, 1);
+      assert.match(settled.teamMessages[0].reply, /Held reply from Milo/);
+      // The desk lock is released again once the call finishes.
+      assert.equal(harness.runtime.setMode("plan").ok, true);
+    } finally {
+      release();
+      harness.cleanup();
+    }
+  });
+
+  test("a teammate's model can call message_teammate and gets the other model's reply", async () => {
+    const harness = makeHarness({
+      replies: [
+        { toolCalls: [call("call-team", "message_teammate", { to: "Milo", message: "What do the tests cover?" })] },
+        { text: "Milo says the tests cover the Team line." },
+        { text: "Milo confirmed what the tests cover." },
+      ],
+    });
+    try {
+      const { nova, milo } = twoDesks(harness);
+      assert.equal(harness.runtime.assignTeamModel({ sessionId: nova, model: "mock-coder" }).ok, true);
+      assert.equal(harness.runtime.assignTeamModel({ sessionId: milo, model: "mock-reasoner" }).ok, true);
+      assert.equal(harness.runtime.selectSession(nova).ok, true);
+
+      assert.equal(harness.runtime.submitTurn("Ask Milo what the tests cover.").ok, true);
+      await waitFor(() => !harness.runtime.state().live.running, "the turn to finish");
+
+      // Sender step 1 -> Milo's consult -> sender step 2.
+      assert.equal(harness.provider.requests.length, 3);
+      const [senderFirst, consult, senderSecond] = harness.provider.requests;
+      assert.equal(senderFirst.model, "mock-coder");
+      assert.ok(
+        (senderFirst.tools ?? []).some((definition) => definition.function.name === "message_teammate"),
+        "the web runtime should offer message_teammate to the model",
+      );
+      assert.match(senderFirst.messages[0].content, /## The Team line/);
+      assert.match(senderFirst.messages[0].content, /Milo \(Researcher\): model mock-reasoner; Team line open/);
+
+      assert.equal(consult.model, "mock-reasoner");
+      assert.deepEqual(
+        (consult.tools ?? []).map((definition) => definition.function.name),
+        ["read", "glob", "grep"],
+      );
+      assert.match(consult.messages[0].content, /Team line consultation \(read-only\)/);
+      assert.match(consult.messages[0].content, /Nova \(Orchestrator, model mock-coder\)/);
+
+      assert.equal(senderSecond.model, "mock-coder");
+      const toolResult = senderSecond.messages[senderSecond.messages.length - 1];
+      assert.equal(toolResult.role, "tool");
+      assert.match(String(toolResult.content), /Milo says the tests cover the Team line/);
+
+      const state = harness.runtime.state();
+      const card = state.entries
+        .flatMap((entry) => (entry.kind === "assistant" ? entry.tools : []))
+        .find((tool) => tool.id === "call-team");
+      assert.ok(card, "the message_teammate tool card should be visible");
+      assert.equal(card?.status, "ok");
+      assert.match(card?.content ?? "", /Milo says the tests cover the Team line/);
+      assert.equal(state.teamMessages.length, 1);
+      assert.match(state.teamMessages[0].text, /What do the tests cover\?/);
+      assert.equal(state.teamMessages[0].reply, "Milo says the tests cover the Team line.");
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  test("message_teammate stays locked for unassigned desks and the terminal has no Team line tool", async () => {
+    const harness = makeHarness({
+      replies: [
+        { toolCalls: [call("call-locked", "message_teammate", { to: "Milo", message: "hi" })] },
+        { text: "The Team line is locked, so I did not send it." },
+      ],
+    });
+    try {
+      const { nova } = twoDesks(harness);
+      assert.equal(harness.runtime.selectSession(nova).ok, true);
+      // Nova has no specific model assigned; Milo is still on the router auto.
+      assert.equal(harness.runtime.submitTurn("Message Milo please.").ok, true);
+      await waitFor(() => !harness.runtime.state().live.running, "the turn to finish");
+
+      assert.equal(harness.provider.requests.length, 2, "no consult call should have run");
+      const locked = harness.provider.requests[1].messages.at(-1);
+      assert.equal(locked?.role, "tool");
+      assert.match(String(locked?.content), /specific model assigned/i);
+      const state = harness.runtime.state();
+      assert.equal(state.teamMessages.length, 0);
+    } finally {
+      harness.cleanup();
+    }
+  });
+
   test("compacts a conversation and reports nothing to undo", async () => {
     const harness = makeHarness({ replies: [{ text: "Hi." }, { text: "Summary: the user said hi." }] });
     try {
@@ -432,6 +707,19 @@ function rawRequest(
     request.on("error", reject);
     if (options.body !== undefined) request.end(options.body);
     else request.end();
+  });
+}
+
+async function postTo(server: WebServerHandle, token: string, pathname: string, body: string): Promise<RawResponse> {
+  return rawRequest(server.port, {
+    method: "POST",
+    path: pathname,
+    headers: {
+      cookie: `harness_token=${token}`,
+      "content-type": "application/json",
+      "content-length": Buffer.byteLength(body),
+    },
+    body,
   });
 }
 
@@ -596,6 +884,72 @@ describe("web server", () => {
     const response = await rawRequest(server.port, { path: "/api/nope", headers: { cookie: COOKIE } });
     assert.equal(response.status, 404);
     assert.match(response.body, /"ok":false/);
+  });
+
+  test("Team line API routes assign models and deliver a reply", async () => {
+    const teamHarness = makeHarness({ replies: [{ text: "Milo's API reply." }] });
+    const teamServer = await startWebServer({ runtime: teamHarness.runtime, port: 0, token: TOKEN });
+    try {
+      const state = teamHarness.runtime.state();
+      const nova = state.session!.id;
+      const created = await postTo(teamServer, TOKEN, "/api/session/new", JSON.stringify({ mode: "build" }));
+      assert.equal(created.status, 200);
+      const milo = (JSON.parse(created.body) as { sessionId: string }).sessionId;
+      await postTo(teamServer, TOKEN, "/api/session/select", JSON.stringify({ id: nova }));
+
+      const synced = await postTo(
+        teamServer,
+        TOKEN,
+        "/api/team/sync",
+        JSON.stringify({
+          members: [
+            { id: nova, name: "Nova", roleId: "lead" },
+            { id: milo, name: "Milo", roleId: "researcher" },
+          ],
+        }),
+      );
+      assert.equal(synced.status, 200);
+      assert.match(synced.body, /"members":2/);
+
+      const router = await postTo(
+        teamServer,
+        TOKEN,
+        "/api/team/assign",
+        JSON.stringify({ sessionId: milo, model: "auto" }),
+      );
+      assert.equal(router.status, 400);
+      assert.match(router.body, /router/i);
+
+      for (const [sessionId, model] of [
+        [nova, "mock-coder"],
+        [milo, "mock-reasoner"],
+      ] as const) {
+        const assigned = await postTo(teamServer, TOKEN, "/api/team/assign", JSON.stringify({ sessionId, model }));
+        assert.equal(assigned.status, 200);
+        assert.match(assigned.body, /"ok":true/);
+      }
+
+      const message = await postTo(
+        teamServer,
+        TOKEN,
+        "/api/team/message",
+        JSON.stringify({ to: milo, message: "Check the API route please." }),
+      );
+      assert.equal(message.status, 200, message.body);
+      const payload = JSON.parse(message.body) as { ok: boolean; reply: string; to: string };
+      assert.equal(payload.ok, true);
+      assert.equal(payload.to, "Milo");
+      assert.match(payload.reply, /Milo's API reply\./);
+
+      const after = await rawRequest(teamServer.port, { path: "/api/state", headers: { cookie: `harness_token=${TOKEN}` } });
+      assert.equal(after.body.includes(TEST_KEY), false);
+      assert.match(after.body, /"teamMessages":\[\{/);
+      assert.match(after.body, /Milo's API reply\./);
+      assert.match(after.body, /"teamBusy":false/);
+    } finally {
+      await teamServer.close();
+      teamHarness.cleanup();
+    }
   });
 
   test("close() releases the port", async () => {

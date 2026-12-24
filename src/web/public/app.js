@@ -52,6 +52,9 @@ const ui = {
   onboarding: false,
   hire: null,
   setup: null,
+  teamSyncedSignature: null,
+  assign: null,
+  message: null,
 };
 
 // ------------------------------------------------------------------ boot
@@ -149,6 +152,7 @@ function applyState(data, options = {}) {
 
   if (ui.setup) ui.setup = null;
   reconcileTeam(data);
+  void syncTeamNow();
 
   const sessionId = data.session ? data.session.id : null;
   const switched = previousSession !== sessionId;
@@ -234,6 +238,22 @@ function reconcileTeam(data) {
   if (changed) saveTeamStore(ui.team);
 }
 
+/** Send the roster names and roles so the backend prompts can use them. */
+function syncTeamNow() {
+  if (!ui.data || !ui.data.configured) return Promise.resolve({ ok: true });
+  const members = orderedSessions().map((session) => {
+    const identity = identityFor(session.id);
+    return { id: session.id, name: identity.name, roleId: identity.roleId };
+  });
+  const signature = members.map((member) => `${member.id}:${member.name}:${member.roleId}`).join("|");
+  if (signature === ui.teamSyncedSignature) return Promise.resolve({ ok: true });
+  ui.teamSyncedSignature = signature;
+  return postAction("/api/team/sync", { members }, { silent: true }).then((result) => {
+    if (!result.ok) ui.teamSyncedSignature = null;
+    return result;
+  });
+}
+
 function maybeSeedOffice(data, options) {
   if (ui.onboarding) return;
   const fresh = !ui.team.seeded && data.sessions.length === 1 && data.session &&
@@ -317,12 +337,23 @@ function agentState(data) {
   if (live.pendingApproval) return { key: "awaiting", label: "Needs your OK", dot: "gold" };
   if (live.running) return { key: "working", label: "Working on it", dot: "green" };
   if (live.compacting) return { key: "working", label: "Tidying context", dot: "green" };
+  if (live.teamBusy) return { key: "working", label: "On the Team line", dot: "green" };
   if (data.session && data.session.messageCount > 0) return { key: "idle", label: "At their desk", dot: "gray" };
   return { key: "fresh", label: "Ready to help", dot: "gray" };
 }
 
 function isBusy() {
-  return Boolean(ui.data && (ui.data.live.running || ui.data.live.compacting));
+  return Boolean(ui.data && (ui.data.live.running || ui.data.live.compacting || ui.data.live.teamBusy));
+}
+
+/** Routers fan out to other models, so they cannot be assigned for the Team line. */
+function isSpecificModelId(id) {
+  return !/^(auto|fusion)(:|$)/i.test(String(id || "").trim());
+}
+
+function assignmentFor(sessionId) {
+  const map = ui.data && ui.data.teamAssignments ? ui.data.teamAssignments : {};
+  return map[sessionId] || null;
 }
 
 function closeModelPopover() {
@@ -417,7 +448,7 @@ function renderShell() {
   compactButton.addEventListener("click", () => void compactConversation());
   addButton.addEventListener("click", () => openHireModal());
   sendButton.addEventListener("click", () => {
-    if (ui.data && ui.data.live.running) void stopTurn();
+    if (ui.data && (ui.data.live.running || ui.data.live.teamBusy)) void stopTurn();
     else void sendMessage();
   });
   textarea.addEventListener("input", () => {
@@ -428,7 +459,7 @@ function renderShell() {
   textarea.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();
-      if (ui.data && ui.data.live.running) return;
+      if (ui.data && (ui.data.live.running || ui.data.live.teamBusy)) return;
       void sendMessage();
     }
   });
@@ -468,6 +499,8 @@ function renderShell() {
     document.addEventListener("keydown", (event) => {
       if (event.key !== "Escape") return;
       if (ui.hire) closeHireModal();
+      else if (ui.assign) closeAssignModal();
+      else if (ui.message) closeMessageModal();
       else if (ui.modelsOpen) closeModelPopover();
     });
   }
@@ -505,6 +538,8 @@ function updateTopbar() {
     statusText = "Waiting for your OK";
   } else if (data.live.running) {
     statusText = `${currentIdentity().name} is working`;
+  } else if (data.live.teamBusy) {
+    statusText = "On the Team line";
   } else if (data.live.compacting) {
     statusText = "Tidying up the context";
   } else {
@@ -637,6 +672,9 @@ function actions() {
     },
     selectSession(id) { void selectSession(id); },
     openHire() { openHireModal(); },
+    assignModel(id) { openAssignModal(id); },
+    clearAssignment(id) { void clearTeamAssignment(id); },
+    messageTeammate(id) { openMessageModal(id); },
     async reconnectLocal() {
       if (!ui.data || isBusy()) return;
       const model = ui.data.session ? ui.data.session.model : "";
@@ -711,7 +749,9 @@ function updateComposer() {
   els.textarea.disabled = busy || ui.sending;
   els.textarea.placeholder = approvalPending
     ? "Answer the permission request above to continue…"
-    : `Message ${identity.name}…`;
+    : data.live.teamBusy && !data.live.running
+      ? "On the Team line — wait for the reply…"
+      : `Message ${identity.name}…`;
   if (els.textarea.value !== ui.composerText) els.textarea.value = ui.composerText;
   autoSizeTextarea();
 
@@ -726,14 +766,14 @@ function updateComposer() {
 function updateSendState() {
   const els = ui.els;
   if (!els || !ui.data) return;
-  const running = ui.data.live.running;
+  const running = ui.data.live.running || ui.data.live.teamBusy;
   const compacting = ui.data.live.compacting;
   if (running) {
     els.sendButton.replaceChildren(icon("stop", 17));
     els.sendButton.className = "send-btn stop";
     els.sendButton.disabled = false;
-    els.sendButton.setAttribute("aria-label", "Stop the current turn");
-    els.sendButton.title = "Stop the current turn";
+    els.sendButton.setAttribute("aria-label", "Stop the current work");
+    els.sendButton.title = "Stop the current work";
   } else {
     els.sendButton.replaceChildren(icon("send", 18));
     els.sendButton.className = "send-btn";
@@ -755,6 +795,7 @@ async function sendMessage(prefilled) {
   const data = ui.data;
   if (!data || !data.configured) return;
   if (data.live.running) return;
+  if (data.live.teamBusy) { toast("Wait for the Team line reply to come back first.", "warn"); return; }
   if (data.live.compacting) { toast("The conversation is being tidied up. Try again in a moment.", "warn"); return; }
   if (data.live.pendingApproval) { toast("Answer the permission request first.", "warn"); return; }
   const text = String(prefilled !== undefined ? prefilled : ui.composerText).trim();
@@ -780,7 +821,7 @@ async function sendMessage(prefilled) {
 
 async function stopTurn() {
   const result = await postAction("/api/abort", {});
-  if (result.ok) toast("Stopping the current turn…", "info");
+  if (result.ok) toast("Stopping the current work…", "info");
 }
 
 async function changeMode(mode) {
@@ -1011,13 +1052,19 @@ function updateModelPopover() {
   if (!ui.modelsOpen) { pop.replaceChildren(); return; }
   pop.replaceChildren();
   const currentModel = ui.data && ui.data.session ? ui.data.session.model : "";
+  const currentId = ui.data && ui.data.session ? ui.data.session.id : "";
+  const assignedModel = currentId ? assignmentFor(currentId) : null;
 
   const refresh = el("button", {
     class: "icon-btn tiny", type: "button", title: "Ask the gateway for models again", "aria-label": "Refresh model list",
     disabled: ui.modelsLoading, onClick: () => void loadModels(),
   }, icon("rotate", 13));
   pop.append(el("div", { class: "popover-head" },
-    el("div", {}, el("strong", { text: "Model for this desk" }), el("span", { text: "Changing the model only affects the current session." })),
+    el("div", {}, el("strong", { text: "Model for this desk" }), el("span", {
+      text: assignedModel
+        ? `Team line open on ${assignedModel}. A router like auto would lock it again.`
+        : "Pick one specific model to open this desk on the Team line. Routers like auto or fusion keep it locked.",
+    })),
     el("div", { class: "popover-head-actions" }, refresh,
       el("button", { class: "icon-btn tiny", type: "button", "aria-label": "Close model picker", onClick: closeModelPopover }, icon("x", 14)))));
 
@@ -1122,7 +1169,12 @@ async function chooseModel(model) {
   if (!result.ok) return;
   ui.modelsOpen = false;
   updateModelPopover();
-  toast(`Switched this desk to ${model}.`, "success");
+  toast(
+    isSpecificModelId(model)
+      ? `Switched this desk to ${model} — Team line open.`
+      : `Switched this desk to ${model}. Routers keep the Team line locked.`,
+    "success",
+  );
   await refreshState();
 }
 
@@ -1256,6 +1308,8 @@ async function hireTeammate() {
   if (root) root.replaceChildren();
   toast(`${identity.name} joined the floor.`, "success");
   await refreshState();
+  // Names feed the backend Team line prompts and lookups.
+  await syncTeamNow();
   // The runtime already switched to the new session; make sure we land on it.
   if (ui.data && ui.data.session && ui.data.session.id !== created.sessionId) {
     const selected = await postAction("/api/session/select", { id: created.sessionId }, { silent: true });
@@ -1266,6 +1320,371 @@ async function hireTeammate() {
   renderTabBody();
   updateComposer();
   focusComposer();
+}
+
+// ------------------------------------------------------------------ team line
+
+function openAssignModal(sessionId) {
+  if (!ui.data || !ui.data.configured) return;
+  if (isBusy()) { toast("Finish the current work before changing the Team line.", "warn"); return; }
+  if (!orderedSessions().some((session) => session.id === sessionId)) return;
+  ui.assign = { sessionId, filter: "", showOffline: false, busy: false, error: null };
+  renderAssignModal();
+  if (!ui.models && !ui.modelsLoading) {
+    void loadModels().then(() => { if (ui.assign) renderAssignModal(); });
+  }
+}
+
+function closeAssignModal() {
+  if (ui.assign && ui.assign.busy) return;
+  ui.assign = null;
+  const root = document.getElementById("modal-root");
+  if (root) root.replaceChildren();
+}
+
+function renderAssignModal() {
+  const root = document.getElementById("modal-root");
+  const draft = ui.assign;
+  if (!root || !draft || !ui.data) return;
+  root.replaceChildren();
+
+  const identity = identityFor(draft.sessionId);
+  const preset = rolePreset(identity.roleId);
+  const assigned = assignmentFor(draft.sessionId);
+  const dialog = el("div", { class: "modal dialog assign-dialog", role: "dialog", "aria-modal": "true", "aria-labelledby": "assign-title" });
+  const body = el("div", { class: "hire-form" });
+
+  body.append(el("div", { class: "modal-head" },
+    el("div", {},
+      el("span", { class: "modal-kicker", text: "Team line" }),
+      el("h2", { id: "assign-title", text: "Assign a specific model" })),
+    el("button", { class: "icon-btn", type: "button", "aria-label": "Close", disabled: draft.busy, onClick: closeAssignModal }, icon("x", 18))));
+
+  body.append(el("div", { class: "hire-preview", style: { "--accent": identity.accent } },
+    portrait(identity, 48, "assign-preview-avatar"),
+    el("div", {},
+      el("strong", { text: identity.name }),
+      el("span", { text: `${preset.label} · ${assigned ? `Team line open on ${assigned}` : "Team line locked"}` }),
+      el("p", { text: assigned
+        ? "Choose a different specific model, or clear the assignment to lock this desk again."
+        : "Pick one concrete model to open this desk on the Team line." }))));
+
+  body.append(el("p", { class: "team-line-note", text: "The Team line only works with a specific model. Routers like auto, auto:coding and fusion are shown but cannot be assigned. The desk will also switch to the model you assign." }));
+
+  const listHost = el("div", { class: "model-list assign-list" });
+  const renderList = () => {
+    listHost.replaceChildren();
+    const models = Array.isArray(ui.models) ? ui.models : [];
+    const query = draft.filter.trim().toLowerCase();
+    const match = (model) =>
+      !query || [model.id, model.name, model.provider].filter(Boolean).some((value) => String(value).toLowerCase().includes(query));
+    const visible = models.filter(match);
+    const ready = visible.filter((model) => model.ready);
+    const offline = visible.filter((model) => !model.ready);
+    const showOffline = draft.showOffline || query.length > 0;
+    if (visible.length === 0) {
+      listHost.append(el("div", { class: "popover-state" }, el("p", { text: "No models match that filter." })));
+      return;
+    }
+    if (ready.length > 0) {
+      listHost.append(el("span", { class: "model-group", text: `Ready to use · ${ready.length}` }));
+      for (const model of ready) listHost.append(assignOption(model, assigned, draft, false));
+    }
+    if (offline.length > 0 && showOffline) {
+      listHost.append(el("span", { class: "model-group muted", text: `Unavailable · ${offline.length}` }));
+      for (const model of offline) listHost.append(assignOption(model, assigned, draft, true));
+    }
+  };
+
+  if (ui.modelsLoading && !ui.models) {
+    body.append(el("div", { class: "popover-state" }, el("span", { class: "mini-spinner", "aria-hidden": "true" }), el("span", { text: "Asking the gateway for models…" })));
+  } else if (ui.modelsError) {
+    body.append(el("div", { class: "popover-state error" },
+      el("p", { text: ui.modelsError }),
+      el("button", { class: "btn soft small", type: "button", onClick: () => void loadModels().then(() => { if (ui.assign) renderAssignModal(); }) }, icon("rotate", 14), el("span", { text: "Try again" }))));
+  } else if (ui.models) {
+    const offlineCount = ui.models.filter((model) => !model.ready).length;
+    if (ui.models.length > 12) {
+      const filter = el("input", {
+        class: "field-input small model-filter", type: "search", placeholder: `Filter ${ui.models.length} models…`,
+        value: draft.filter, "aria-label": "Filter models", spellcheck: "false", autocomplete: "off",
+      });
+      filter.addEventListener("input", () => {
+        draft.filter = filter.value;
+        renderList();
+      });
+      body.append(filter);
+    }
+    if (offlineCount > 0) {
+      body.append(el("button", {
+        class: `model-offline-toggle${draft.showOffline ? " open" : ""}`, type: "button",
+        "aria-pressed": draft.showOffline ? "true" : "false",
+        onClick: (event) => {
+          event.stopPropagation();
+          draft.showOffline = !draft.showOffline;
+          renderAssignModal();
+        },
+      }, icon("chevron", 13), el("span", {
+        text: draft.showOffline ? "Hide unavailable models" : `Show ${offlineCount} unavailable model${offlineCount === 1 ? "" : "s"}`,
+      })));
+    }
+    body.append(listHost);
+    renderList();
+  }
+
+  const customInput = el("input", {
+    class: "field-input small", type: "text", placeholder: "or type a model id", "aria-label": "Custom model id",
+    spellcheck: "false", autocomplete: "off", disabled: draft.busy,
+  });
+  const customForm = el("form", { class: "custom-model-form" },
+    customInput,
+    el("button", { class: "btn soft small", type: "submit", disabled: draft.busy }, el("span", { text: "Assign model" })));
+  customForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const value = customInput.value.trim();
+    if (!value) { draft.error = "Type a model id first."; renderAssignModal(); return; }
+    if (!isSpecificModelId(value)) {
+      draft.error = "Routers like auto, auto:coding and fusion cannot be assigned for the Team line. Choose one specific model instead.";
+      renderAssignModal();
+      return;
+    }
+    void assignModelTo(draft.sessionId, value);
+  });
+  body.append(customForm);
+
+  if (draft.error) body.append(el("p", { class: "form-error", text: draft.error }));
+
+  body.append(el("div", { class: "modal-actions" },
+    assigned ? el("button", { class: "btn ghost small", type: "button", disabled: draft.busy, onClick: () => void assignModelTo(draft.sessionId, "") }, icon("x", 13), el("span", { text: "Clear assignment" })) : null,
+    el("button", { class: "btn soft", type: "button", disabled: draft.busy, onClick: closeAssignModal }, el("span", { text: draft.busy ? "Saving…" : "Close" }))));
+
+  dialog.append(body);
+  const overlay = el("div", { class: "modal-overlay", onMousedown: (event) => { if (event.target === event.currentTarget) closeAssignModal(); } }, dialog);
+  root.append(overlay);
+}
+
+function assignOption(model, assigned, draft, offline) {
+  const active = model.id === assigned;
+  const router = Boolean(model.router) || !isSpecificModelId(model.id);
+  const disabled = draft.busy || !model.ready || router;
+  return el("button", {
+    class: `model-option${active ? " active" : ""}${model.ready ? "" : " offline"}${router ? " router" : ""}`,
+    type: "button", disabled,
+    title: router
+      ? "Routers fan out to other models and cannot be assigned for the Team line."
+      : model.ready ? `Assign ${model.id} to this desk` : `${model.id} is not available yet — add a provider key in FreeLLMAPI.`,
+    onClick: () => void assignModelTo(draft.sessionId, model.id),
+  },
+    el("span", { class: "model-radio", "aria-hidden": "true" }),
+    el("span", { class: "model-option-main" },
+      el("span", { class: "model-id", text: model.id }),
+      model.name && model.name !== model.id ? el("span", { class: "model-name", text: model.name }) : null,
+      el("span", { class: "model-tags" },
+        router ? el("span", { class: "mini-tag warn", text: "router · not assignable" }) : null,
+        el("span", { class: `mini-tag${model.ready ? " ok" : ""}`, text: model.ready ? "ready" : "unavailable" }),
+        model.contextLength ? el("span", { class: "mini-tag", text: `${compactNumber(model.contextLength)} ctx` }) : null)),
+    active ? icon("check", 15) : null);
+}
+
+async function assignModelTo(sessionId, model) {
+  const draft = ui.assign;
+  if (!draft || draft.busy) return;
+  if (model && !isSpecificModelId(model)) {
+    draft.error = "Routers like auto, auto:coding and fusion cannot be assigned for the Team line. Choose one specific model instead.";
+    renderAssignModal();
+    return;
+  }
+  draft.busy = true;
+  draft.error = null;
+  renderAssignModal();
+  const result = await postAction("/api/team/assign", { sessionId, model }, { silent: true });
+  if (!result.ok) {
+    if (ui.assign === draft) {
+      draft.busy = false;
+      draft.error = result.error || "Could not save that assignment.";
+      renderAssignModal();
+    }
+    return;
+  }
+  const name = identityFor(sessionId).name;
+  if (ui.assign === draft) {
+    ui.assign = null;
+    const root = document.getElementById("modal-root");
+    if (root) root.replaceChildren();
+    toast(model ? `${name}'s desk is on ${model} — Team line open.` : `${name}'s Team line is locked again.`, "success");
+  }
+  await refreshState();
+}
+
+async function clearTeamAssignment(sessionId) {
+  if (isBusy()) { toast("Finish the current work before changing the Team line.", "warn"); return; }
+  const result = await postAction("/api/team/assign", { sessionId, model: "" });
+  if (!result.ok) return;
+  toast(`${identityFor(sessionId).name}'s Team line is locked again.`, "success");
+  await refreshState();
+}
+
+function openMessageModal(toId) {
+  if (!ui.data || !ui.data.configured) return;
+  if (isBusy()) { toast("Finish the current work before using the Team line.", "warn"); return; }
+  const fromId = ui.data.session ? ui.data.session.id : null;
+  if (!fromId || !toId || toId === fromId) return;
+  if (!orderedSessions().some((session) => session.id === toId)) return;
+  ui.message = { toId, text: "", busy: false, error: null, reply: null };
+  renderMessageModal();
+  void syncTeamNow();
+}
+
+function closeMessageModal() {
+  ui.message = null;
+  const root = document.getElementById("modal-root");
+  if (root) root.replaceChildren();
+}
+
+function teamPersonCard(identity, label, model) {
+  const preset = rolePreset(identity.roleId);
+  return el("div", { class: `team-person${model ? " open" : ""}` },
+    portrait(identity, 34),
+    el("div", { class: "team-person-main" },
+      el("span", { class: "team-person-kicker", text: label }),
+      el("strong", { text: identity.name }),
+      el("span", { class: "team-person-role", text: preset.label }),
+      el("span", { class: "team-person-model", text: model || "Team line locked" })));
+}
+
+function renderMessageModal() {
+  const root = document.getElementById("modal-root");
+  const draft = ui.message;
+  const data = ui.data;
+  if (!root || !draft || !data || !data.session) return;
+  root.replaceChildren();
+
+  const fromSession = data.session;
+  const fromIdentity = currentIdentity();
+  const toIdentity = identityFor(draft.toId);
+  const fromModel = assignmentFor(fromSession.id);
+  const toModel = assignmentFor(draft.toId);
+  const fromLocked = !fromModel;
+  const toLocked = !toModel;
+  const missing = fromLocked || toLocked;
+
+  const dialog = el("div", { class: "modal dialog message-dialog", role: "dialog", "aria-modal": "true", "aria-labelledby": "message-title" });
+  const body = el("div", { class: "hire-form" });
+
+  body.append(el("div", { class: "modal-head" },
+    el("div", {},
+      el("span", { class: "modal-kicker", text: "Team line" }),
+      el("h2", { id: "message-title", text: `Message ${toIdentity.name}` })),
+    el("button", { class: "icon-btn", type: "button", "aria-label": "Close", onClick: closeMessageModal }, icon("x", 18))));
+
+  body.append(el("div", { class: "team-people" },
+    teamPersonCard(fromIdentity, "From this desk", fromModel),
+    el("span", { class: "team-people-arrow", "aria-hidden": "true" }, icon("arrowUpRight", 16)),
+    teamPersonCard(toIdentity, "To teammate", toModel)));
+
+  if (missing) {
+    const assignFrom = () => { ui.message = null; openAssignModal(fromSession.id); };
+    const assignTo = () => { ui.message = null; openAssignModal(draft.toId); };
+    const buttons = [];
+    if (fromLocked) buttons.push(el("button", { class: "btn primary small", type: "button", onClick: assignFrom }, icon("key", 14), el("span", { text: `Assign a model to ${fromIdentity.name}` })));
+    if (toLocked) buttons.push(el("button", { class: `btn ${fromLocked ? "soft" : "primary"} small`, type: "button", onClick: assignTo }, icon("key", 14), el("span", { text: `Assign a model to ${toIdentity.name}` })));
+    body.append(el("div", { class: "team-gate" },
+      el("strong", { text: "The Team line needs specific models on both desks" }),
+      el("p", { text: fromLocked && toLocked
+        ? `Assign one specific model to ${fromIdentity.name} and one to ${toIdentity.name} first. Routers like auto or fusion do not count.`
+        : fromLocked
+          ? `${fromIdentity.name}'s desk has no specific model assigned yet. Routers like auto or fusion do not count.`
+          : `${toIdentity.name}'s desk has no specific model assigned yet. Routers like auto or fusion do not count.` }),
+      el("div", { class: "team-gate-actions" }, buttons)));
+    body.append(el("div", { class: "modal-actions" },
+      el("button", { class: "btn soft", type: "button", onClick: closeMessageModal }, el("span", { text: "Close" }))));
+  } else {
+    const textarea = el("textarea", {
+      class: "field-input team-message-input", rows: 4, maxlength: "4000",
+      placeholder: `Ask ${toIdentity.name} something, or share context they can read…`,
+      value: draft.text, disabled: draft.busy, spellcheck: "false",
+      "aria-label": `Message for ${toIdentity.name}`,
+    });
+    const sendBtn = el("button", {
+      class: "btn primary", type: "submit",
+      disabled: draft.busy || draft.text.trim().length === 0,
+    }, icon("send", 15), el("span", { text: draft.busy ? "Waiting for reply…" : "Send over Team line" }));
+    textarea.addEventListener("input", () => {
+      if (ui.message !== draft) return;
+      draft.text = textarea.value;
+      sendBtn.disabled = draft.busy || draft.text.trim().length === 0;
+    });
+
+    body.append(el("label", { class: "field" },
+      el("span", { class: "field-label", text: "Your message" }),
+      textarea));
+    body.append(el("p", { class: "team-line-note", text: `${toIdentity.name}'s model (${toModel}) will be consulted read-only on its own session. It can use read, glob and grep, cannot edit files, and its reply comes back here.` }));
+
+    if (draft.reply) {
+      body.append(el("div", { class: "team-reply-card" },
+        el("div", { class: "team-reply-head" },
+          icon("chat", 15),
+          el("strong", { text: `Reply from ${toIdentity.name}` }),
+          el("span", { text: toModel || "" })),
+        el("p", { class: "team-reply-text", text: draft.reply })));
+    }
+    if (draft.busy) {
+      body.append(el("div", { class: "team-wait" },
+        el("span", { class: "mini-spinner", "aria-hidden": "true" }),
+        el("span", { text: `${toIdentity.name}'s model (${toModel}) is reading the project…` })));
+    }
+    if (draft.error) body.append(el("p", { class: "form-error", text: draft.error }));
+
+    const form = el("form", { class: "team-message-form" },
+      el("div", { class: "modal-actions" },
+        el("button", { class: "btn ghost", type: "button", onClick: closeMessageModal }, el("span", { text: draft.reply ? "Done" : "Close" })),
+        sendBtn));
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void sendTeamLineMessage();
+    });
+    body.append(form);
+  }
+
+  dialog.append(body);
+  const overlay = el("div", { class: "modal-overlay", onMousedown: (event) => { if (event.target === event.currentTarget) closeMessageModal(); } }, dialog);
+  root.append(overlay);
+  if (!missing) {
+    const input = dialog.querySelector("textarea");
+    if (input && !draft.busy) setTimeout(() => { if (ui.message === draft) input.focus(); }, 0);
+  }
+}
+
+async function sendTeamLineMessage() {
+  const draft = ui.message;
+  if (!draft || draft.busy) return;
+  const text = draft.text.trim();
+  if (!text) { draft.error = "Write a message first."; renderMessageModal(); return; }
+  draft.busy = true;
+  draft.error = null;
+  draft.reply = null;
+  renderMessageModal();
+  const result = await postAction("/api/team/message", { to: draft.toId, message: text }, { silent: true });
+  if (!result.ok) {
+    const message = result.error || "The Team line could not deliver that message.";
+    if (ui.message === draft) {
+      draft.busy = false;
+      draft.error = message;
+      renderMessageModal();
+    } else {
+      toast(message, "error");
+    }
+    return;
+  }
+  if (ui.message === draft) {
+    draft.busy = false;
+    draft.text = "";
+    draft.error = null;
+    draft.reply = result.reply;
+    renderMessageModal();
+  }
+  toast(`${result.to} replied over the Team line.`, "success");
+  await refreshState();
 }
 
 // ------------------------------------------------------------------ setup & fatal views

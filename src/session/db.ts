@@ -9,6 +9,8 @@
      tool_calls - an audit log of every tool the model asked for and what happened
      usage_log  - token counts per model call, for stats
      snapshots  - copies of files taken before edit/write, so /undo can restore them
+     team_assignments - specific per-desk model choices that unlock the Team line
+     team_messages    - the audit trail of teammate-to-teammate messages
    ========================================================================== */
 
 import { mkdirSync } from "node:fs";
@@ -77,6 +79,26 @@ CREATE TABLE IF NOT EXISTS snapshots (
   created_at     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_snapshots_session ON snapshots(session_id, turn_id);
+
+CREATE TABLE IF NOT EXISTS team_assignments (
+  session_id  TEXT PRIMARY KEY,
+  model       TEXT NOT NULL,
+  assigned_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS team_messages (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  from_id    TEXT NOT NULL,
+  from_name  TEXT NOT NULL,
+  from_model TEXT NOT NULL,
+  to_id      TEXT NOT NULL,
+  to_name    TEXT NOT NULL,
+  to_model   TEXT NOT NULL,
+  body       TEXT NOT NULL,
+  reply      TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_team_messages_created ON team_messages(id DESC);
 `;
 
 /** Open the database file (creating folders and tables as needed). */
@@ -94,4 +116,4 @@ export function openDatabase(dbPath: string): DatabaseSync {
 }
 
 /** Number of the newest migration applied. Bump when changing SCHEMA above. */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;

@@ -50,6 +50,36 @@ export interface NewMessage {
   reasoning?: string;
 }
 
+export interface TeamAssignmentRow {
+  sessionId: string;
+  model: string;
+  assignedAt: number;
+}
+
+export interface TeamMessageRow {
+  id: number;
+  fromId: string;
+  fromName: string;
+  fromModel: string;
+  toId: string;
+  toName: string;
+  toModel: string;
+  body: string;
+  reply: string;
+  createdAt: number;
+}
+
+export interface NewTeamMessage {
+  fromId: string;
+  fromName: string;
+  fromModel: string;
+  toId: string;
+  toName: string;
+  toModel: string;
+  body: string;
+  reply: string;
+}
+
 export interface UsageTotals {
   promptTokens: number;
   completionTokens: number;
@@ -377,6 +407,61 @@ export class SessionStore {
     for (const id of ids) statement.run(now, id);
   }
 
+  // ------------------------------------------------------------- team line
+
+  /** Remember the concrete model assigned to one desk (session). */
+  setTeamAssignment(sessionId: string, model: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO team_assignments (session_id, model, assigned_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET model = excluded.model, assigned_at = excluded.assigned_at`,
+      )
+      .run(sessionId, model, Date.now());
+  }
+
+  /** Drop the assignment so the desk is locked for teammate communication again. */
+  clearTeamAssignment(sessionId: string): void {
+    this.db.prepare(`DELETE FROM team_assignments WHERE session_id = ?`).run(sessionId);
+  }
+
+  getTeamAssignment(sessionId: string): TeamAssignmentRow | null {
+    const row = this.db.prepare(`SELECT * FROM team_assignments WHERE session_id = ?`).get(sessionId) as RawRow | undefined;
+    return row ? mapTeamAssignment(row) : null;
+  }
+
+  listTeamAssignments(): TeamAssignmentRow[] {
+    const rows = this.db.prepare(`SELECT * FROM team_assignments ORDER BY assigned_at ASC`).all() as RawRow[];
+    return rows.map(mapTeamAssignment);
+  }
+
+  addTeamMessage(message: NewTeamMessage): number {
+    const result = this.db
+      .prepare(
+        `INSERT INTO team_messages (from_id, from_name, from_model, to_id, to_name, to_model, body, reply, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        message.fromId,
+        message.fromName,
+        message.fromModel,
+        message.toId,
+        message.toName,
+        message.toModel,
+        message.body,
+        message.reply,
+        Date.now(),
+      );
+    return asNumber(result.lastInsertRowid);
+  }
+
+  listTeamMessages(limit = 30): TeamMessageRow[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM team_messages ORDER BY id DESC LIMIT ?`)
+      .all(limit) as RawRow[];
+    return rows.map(mapTeamMessage);
+  }
+
   close(): void {
     this.db.close();
   }
@@ -461,6 +546,29 @@ function mapToolCallRow(row: RawRow): ToolCallRow {
     result: asNullableString(row.result),
     createdAt: asNumber(row.created_at),
     updatedAt: asNumber(row.updated_at),
+  };
+}
+
+function mapTeamAssignment(row: RawRow): TeamAssignmentRow {
+  return {
+    sessionId: asString(row.session_id),
+    model: asString(row.model),
+    assignedAt: asNumber(row.assigned_at),
+  };
+}
+
+function mapTeamMessage(row: RawRow): TeamMessageRow {
+  return {
+    id: asNumber(row.id),
+    fromId: asString(row.from_id),
+    fromName: asString(row.from_name),
+    fromModel: asString(row.from_model),
+    toId: asString(row.to_id),
+    toName: asString(row.to_name),
+    toModel: asString(row.to_model),
+    body: asString(row.body),
+    reply: asString(row.reply),
+    createdAt: asNumber(row.created_at),
   };
 }
 

@@ -99,6 +99,8 @@ export interface UiNotice {
 export interface UiLiveState {
   running: boolean;
   compacting: boolean;
+  /** True while a Team line message is being answered by another teammate's model. */
+  teamBusy: boolean;
   pendingApproval: UiPendingApproval | null;
   /** Messages produced by the loop for this turn (warnings, step limit, ...). */
   notices: UiNotice[];
@@ -121,6 +123,24 @@ export interface UiStatePayload {
   sessions: UiSessionSummary[];
   entries: UiEntry[];
   live: UiLiveState;
+  /** Explicit, specific model assignments keyed by session id (unlocks the Team line). */
+  teamAssignments: Record<string, string>;
+  /** Recent teammate-to-teammate messages, newest first. */
+  teamMessages: UiTeamMessage[];
+}
+
+/** One completed exchange over the Team line between two teammates' models. */
+export interface UiTeamMessage {
+  id: number;
+  fromId: string;
+  fromName: string;
+  fromModel: string;
+  toId: string;
+  toName: string;
+  toModel: string;
+  text: string;
+  reply: string;
+  at: number;
 }
 
 export interface UiModel {

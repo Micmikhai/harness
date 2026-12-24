@@ -57,6 +57,8 @@ export interface ToolContext {
   switchMode(target: Mode, reason: string): Promise<ModeSwitchResult>;
   /** Save a file's current bytes before it is changed, so /undo can restore it. */
   snapshotFile(absPath: string): Promise<void>;
+  /** Team line: send text to another teammate's model and return its reply. */
+  messageTeammate?(to: string, message: string): Promise<ToolResult>;
 }
 
 export interface ToolSpec<S extends z.ZodType = z.ZodType> {

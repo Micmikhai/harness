@@ -18,15 +18,32 @@ import { bashTool } from "./bash.ts";
 import { editTool } from "./edit.ts";
 import { globTool } from "./glob.ts";
 import { grepTool } from "./grep.ts";
+import { messageTeammateTool } from "./message-teammate.ts";
 import { readTool } from "./read.ts";
 import { switchModeTool } from "./switch-mode.ts";
 import { todoTool } from "./todo.ts";
 import { writeTool } from "./write.ts";
 
-/** Order here is the order the model sees. */
-const ALL_TOOLS: ToolSpec[] = [readTool, globTool, grepTool, editTool, writeTool, bashTool, todoTool, switchModeTool];
+/** Order here is the order the model sees. The Team line tool is offered on
+ *  top of these by the agent loop only when the web runtime provides it, so
+ *  terminal sessions and the mode lists stay unchanged. */
+const ALL_TOOLS: ToolSpec[] = [
+  readTool,
+  globTool,
+  grepTool,
+  editTool,
+  writeTool,
+  bashTool,
+  todoTool,
+  switchModeTool,
+];
 
-const BY_NAME = new Map<string, ToolSpec>(ALL_TOOLS.map((tool) => [tool.name, tool]));
+/** Tools a consulted teammate may use: it can look, never change anything. */
+export const CONSULT_TOOL_NAMES = ["read", "glob", "grep"] as const;
+
+const BY_NAME = new Map<string, ToolSpec>(
+  [...ALL_TOOLS, messageTeammateTool].map((tool) => [tool.name, tool]),
+);
 
 export function getTool(name: string): ToolSpec | undefined {
   return BY_NAME.get(name);
@@ -39,6 +56,16 @@ export function allToolNames(): string[] {
 /** Tools the model is allowed to call in the given mode. */
 export function toolsForMode(mode: Mode): ToolSpec[] {
   return ALL_TOOLS.filter((tool) => (mode === "build" ? true : tool.planAllowed));
+}
+
+/** Look up an explicit list of tool names, keeping their order. */
+export function toolsForNames(names: readonly string[]): ToolSpec[] {
+  const found: ToolSpec[] = [];
+  for (const name of names) {
+    const tool = BY_NAME.get(name);
+    if (tool) found.push(tool);
+  }
+  return found;
 }
 
 const schemaCache = new Map<string, Record<string, unknown>>();
@@ -54,9 +81,9 @@ function jsonSchemaFor(tool: ToolSpec): Record<string, unknown> {
   return schema;
 }
 
-/** The tool list in the shape the OpenAI SDK sends to the model. */
-export function toolDefinitionsForMode(mode: Mode): ToolDefinition[] {
-  return toolsForMode(mode).map((tool) => ({
+/** The OpenAI SDK tool list for an explicit set of tools. */
+export function toolDefinitionsForTools(tools: ToolSpec[]): ToolDefinition[] {
+  return tools.map((tool) => ({
     type: "function",
     function: {
       name: tool.name,
@@ -64,6 +91,11 @@ export function toolDefinitionsForMode(mode: Mode): ToolDefinition[] {
       parameters: jsonSchemaFor(tool),
     },
   }));
+}
+
+/** The tool list in the shape the OpenAI SDK sends to the model. */
+export function toolDefinitionsForMode(mode: Mode): ToolDefinition[] {
+  return toolDefinitionsForTools(toolsForMode(mode));
 }
 
 export type ParsedArguments = { ok: true; args: unknown } | { ok: false; error: string };
