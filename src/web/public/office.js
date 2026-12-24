@@ -25,6 +25,7 @@ const P = {
   woodDark: "#4a2a2c", red: "#cb4c3c", redDark: "#9a3536", redHi: "#ea7659",
   gold: "#e2a23a", goldHi: "#f5cf6e", green: "#57814f", greenHi: "#7ba765",
   greenDark: "#38583d", blue: "#4f8198", glass: "#8cc2cf", glassHi: "#d6eee8",
+  glassDeep: "#5f9fb0", frame: "#d99b45", frameHi: "#f3cb7a",
   screen: "#263640", screenGlow: "#7fd4c5", white: "#fffaf0", gray: "#8d7a72",
 };
 
@@ -441,10 +442,27 @@ function paintWindow(c, gx, gy, width, height) {
   c.fillStyle = P.frame;
   c.fillRect(w / 2 - 2, 0, 4, height);
   c.fillRect(0, height / 2 - 2, w, 4);
+  // Sill board along the bottom, following the wall slope.
+  c.fillStyle = "rgba(43,26,39,.22)"; c.fillRect(-8, height + 5, w + 16, 3);
+  c.fillStyle = P.frameHi; c.fillRect(-8, height + 2, w + 16, 3);
+  c.fillStyle = "#fbe6b8"; c.fillRect(-8, height + 2, w + 16, 1);
+  rect(c, w / 2 - 2, height + 2, 4, 3, P.frame);
   c.restore();
-  // Little sill and plant on it.
-  const s = iso(gx + width / 2, 0, 24 + height);
-  rect(c, s.x - 8, s.y + height / 2 + 10, 22, 3, P.frameHi);
+  // A little potted herb sitting on the right end of the sill.
+  const lx = w - 11;
+  drawSillPlant(c, Math.round(p.x) + lx, Math.round(p.y + 8) + height + 2 + 0.5 * lx);
+}
+
+/** A small potted herb for a window sill. (x, y) is the base of the pot. */
+function drawSillPlant(c, x, y) {
+  const s = 0.42;
+  terracottaPot(c, x, y, s);
+  const rimY = y - 22 * s;
+  plantLeaf(c, x - 2, rimY, -0.78, 10, 4.2, LEAF_DARK, null);
+  plantLeaf(c, x + 2, rimY, 0.78, 10, 4.2, LEAF_DARK, null);
+  plantLeaf(c, x - 1, rimY, -0.38, 12, 4.6, LEAF_GREEN, "#2f4a35");
+  plantLeaf(c, x + 1, rimY, 0.42, 12, 4.6, LEAF_MID, "#2f4a35");
+  plantLeaf(c, x, rimY, 0.02, 13, 4.8, LEAF_LIGHT, "#3f6340");
 }
 
 function paintLeftWallDecor(c) {
@@ -478,19 +496,10 @@ function paintLeftWallDecor(c) {
   }
   c.fillStyle = "#efe0c2"; c.fillRect(38, -5, 5, 5);
   c.restore();
-  // Hanging plant on the left wall: bracket, string and pot all connect.
-  const hp = iso(0, 10.7, 56);
-  const hx = Math.round(hp.x), hy = Math.round(hp.y);
-  rect(c, hx - 3, hy - 1, 6, 2, P.railHi);
-  rect(c, hx - 1, hy + 1, 2, 19, P.rail);
-  rect(c, hx - 5, hy + 20, 11, 6, "#bc6a4e");
-  rect(c, hx - 5, hy + 20, 11, 2, "#d18563");
-  rect(c, hx - 6, hy + 25, 13, 2, "#8d483e");
-  for (let i = 0; i < 6; i += 1) {
-    const vx = hx - 7 + i * 2.3, vy = hy + 16 + (i % 3) * 4;
-    rect(c, vx, vy, 4, 4, i % 2 ? P.green : P.greenHi);
-    rect(c, vx + 2, vy + 4, 2, 5, P.greenDark);
-  }
+  // Hanging pothos tucked into the top corner by the bunting: bracket, cords
+  // and terracotta pot all connect, with vines spilling down beside the frames.
+  const hp = iso(0, 0.05, 60);
+  drawHangingPlant(c, Math.round(hp.x) - 4, Math.round(hp.y) - 2);
 }
 
 // ------------------------------------------------------------------ furniture
@@ -837,29 +846,180 @@ function drawCat(c, t) {
   rect(c, x + 10, y + 2, 6, 2, "#c6763e");
 }
 
+// ------------------------------------------------------------------ plants
+
+const LEAF_DARK = "#38583d";
+const LEAF_MID = "#4a7347";
+const LEAF_GREEN = "#57814f";
+const LEAF_LIGHT = "#7ba765";
+const LEAF_LIME = "#9cc27f";
+const STEM = "#3c5a3c";
+const POT_BODY = "#c26a4d";
+const POT_SHADE = "#a95341";
+const POT_HI = "#e28b63";
+const POT_DARK = "#8d483e";
+const POT_SOIL = "#5a372f";
+
+/** A broad pointed leaf. angle 0 points straight up; positive turns right. */
+function plantLeaf(c, x, y, angle, len, width, fill, vein) {
+  if (len < 1 || width < 0.5) return;
+  c.save();
+  c.translate(x, y);
+  c.rotate(angle);
+  c.beginPath();
+  c.moveTo(0, 0);
+  c.bezierCurveTo(width, -len * 0.22, width * 0.86, -len * 0.72, 0, -len);
+  c.bezierCurveTo(-width * 0.86, -len * 0.72, -width, -len * 0.22, 0, 0);
+  c.fillStyle = fill;
+  c.fill();
+  if (vein) {
+    c.strokeStyle = vein;
+    c.lineWidth = 1;
+    c.globalAlpha = 0.6;
+    c.beginPath();
+    c.moveTo(0, -1.5);
+    c.lineTo(0, -len * 0.8);
+    c.moveTo(0, -len * 0.34);
+    c.lineTo(width * 0.42, -len * 0.5);
+    c.moveTo(0, -len * 0.34);
+    c.lineTo(-width * 0.42, -len * 0.5);
+    c.stroke();
+    c.globalAlpha = 1;
+  }
+  c.restore();
+}
+
+function plantStem(c, x1, y1, cx, cy, x2, y2, width) {
+  c.strokeStyle = STEM;
+  c.lineWidth = width;
+  c.lineCap = "round";
+  c.beginPath();
+  c.moveTo(x1, y1);
+  c.quadraticCurveTo(cx, cy, x2, y2);
+  c.stroke();
+}
+
+/** A warm terracotta pot with a saucer, rim, and a peek of soil. */
+function terracottaPot(c, x, y, s) {
+  c.fillStyle = "rgba(43,27,40,.2)";
+  c.beginPath(); c.ellipse(x, y + 2 * s, 19 * s, 6 * s, 0, 0, Math.PI * 2); c.fill();
+  c.fillStyle = POT_DARK;
+  c.beginPath(); c.ellipse(x, y + 1 * s, 12 * s, 4 * s, 0, 0, Math.PI * 2); c.fill();
+  poly(c, [
+    { x: x - 12 * s, y: y - 16 * s }, { x: x + 12 * s, y: y - 16 * s },
+    { x: x + 9 * s, y: y + 1 * s }, { x: x - 9 * s, y: y + 1 * s },
+  ], POT_BODY);
+  poly(c, [
+    { x: x + 2 * s, y: y - 16 * s }, { x: x + 12 * s, y: y - 16 * s },
+    { x: x + 9 * s, y: y + 1 * s }, { x: x + 2 * s, y: y + 1 * s },
+  ], POT_SHADE);
+  rect(c, x - 14 * s, y - 21 * s, 28 * s, 6 * s, POT_SHADE);
+  rect(c, x - 14 * s, y - 21 * s, 28 * s, 2 * s, POT_HI);
+  rect(c, x - 14 * s, y - 16 * s, 28 * s, 1.5 * s, POT_DARK);
+  rect(c, x - 10 * s, y - 22.5 * s, 20 * s, 2.5 * s, POT_SOIL);
+  rect(c, x - 7 * s, y - 22 * s, 3 * s, 1, "#7a4c3c");
+  rect(c, x + 3 * s, y - 21 * s, 2 * s, 1, "#7a4c3c");
+}
+
+/** A trailing pothos in a small hanging pot. (x, y) is the bracket plate. */
+function drawHangingPlant(c, x, y) {
+  // Bracket: wall plate, arm reaching out to the right, and a brace.
+  rect(c, x - 1, y - 4, 5, 11, P.woodDark);
+  rect(c, x - 1, y - 4, 5, 2, P.woodHi);
+  rect(c, x + 3, y - 2, 18, 3, P.woodDark);
+  rect(c, x + 3, y - 2, 18, 1, P.woodHi);
+  poly(c, [{ x: x + 4, y: y + 1 }, { x: x + 11, y: y + 1 }, { x: x + 4, y: y + 8 }], P.woodDark);
+  // Cords from the arm down to the pot rim.
+  const px = x + 13;
+  const py = y + 18;
+  rect(c, px - 8, y + 1, 1, py - y - 1, "#8a6a4a");
+  rect(c, px + 7, y + 1, 1, py - y - 1, "#8a6a4a");
+  // Trailing vines hang behind the pot rim and spill over both sides.
+  const vines = [
+    { tx: px - 13, len: 22, side: -1, back: true },
+    { tx: px + 12, len: 19, side: 1, back: true },
+    { tx: px - 6, len: 34, side: -1, back: false },
+    { tx: px + 6, len: 28, side: 1, back: false },
+  ];
+  for (const v of vines) {
+    const sx = px + v.side * 4;
+    const sy = py + 1;
+    const by = sy + v.len;
+    c.strokeStyle = v.back ? "#2f4a35" : STEM;
+    c.lineWidth = 1.4;
+    c.lineCap = "round";
+    c.beginPath();
+    c.moveTo(sx, sy);
+    c.bezierCurveTo(sx + v.side * 6, sy + v.len * 0.3, v.tx - v.side * 2, sy + v.len * 0.72, v.tx, by);
+    c.stroke();
+    const count = Math.max(3, Math.round(v.len / 6.5));
+    for (let i = 0; i < count; i += 1) {
+      const k = (i + 0.9) / (count + 0.3);
+      const lx = sx + (v.tx - sx) * k + Math.sin(k * Math.PI) * v.side * 4;
+      const ly = sy + v.len * k;
+      const outward = Math.PI - v.side * 0.6;
+      const angle = i % 2 === 0 ? outward : Math.PI - v.side * 0.18;
+      const palette = v.back
+        ? [LEAF_DARK, LEAF_MID]
+        : [LEAF_GREEN, LEAF_LIGHT, LEAF_MID];
+      const fill = palette[(i + (v.back ? 0 : 1)) % palette.length];
+      plantLeaf(c, lx, ly, angle, 9, 4.2, fill, null);
+    }
+  }
+  // Pot: a small terracotta cup with rim and shade.
+  poly(c, [
+    { x: px - 9, y: py + 2 }, { x: px + 9, y: py + 2 },
+    { x: px + 7, y: py + 12 }, { x: px - 7, y: py + 12 },
+  ], POT_BODY);
+  poly(c, [
+    { x: px + 1, y: py + 2 }, { x: px + 9, y: py + 2 },
+    { x: px + 7, y: py + 12 }, { x: px + 1, y: py + 12 },
+  ], POT_SHADE);
+  rect(c, px - 10, py - 1, 20, 3, POT_HI);
+  rect(c, px - 10, py + 2, 20, 1, POT_DARK);
+  rect(c, px - 10, py - 1, 20, 1, "#efab7b");
+  // Bright leaves spilling over the rim in front.
+  plantLeaf(c, px - 6, py + 1, -1.95, 11, 4.5, LEAF_LIGHT, "#3f6340");
+  plantLeaf(c, px + 5, py + 1, 1.95, 12, 4.5, LEAF_GREEN, "#2f4a35");
+  plantLeaf(c, px - 2, py, -0.85, 10, 4.6, LEAF_MID, "#2f4a35");
+  plantLeaf(c, px + 2, py, 0.75, 11, 4.8, LEAF_LIME, "#56814f");
+  plantLeaf(c, px - 1, py - 1, -0.2, 12, 5, LEAF_GREEN, "#2f4a35");
+}
+
 function drawPlant(c, gx, gy, big, t) {
   const p = iso(gx, gy, 0);
   const x = Math.round(p.x), y = Math.round(p.y + 6);
   const s = big ? 1 : 0.72;
-  c.fillStyle = "rgba(43,27,40,.2)"; c.beginPath(); c.ellipse(x, y + 2, 18 * s, 6 * s, 0, 0, Math.PI * 2); c.fill();
-  // Pot.
-  poly(c, [{ x: x - 12 * s, y: y - 16 * s }, { x: x + 12 * s, y: y - 16 * s }, { x: x + 9 * s, y: y + 2 }, { x: x - 9 * s, y: y + 2 }], "#c26a4d");
-  rect(c, x - 14 * s, y - 19 * s, 28 * s, 5 * s, "#a95341");
-  rect(c, x - 12 * s, y - 19 * s, 24 * s, 2 * s, "#e28b63");
-  // Leaves, gently swaying.
-  const sway = Math.sin(t * 1.4 + gx) * 2;
-  const leaves = [[-8, -42, 12, 26, P.greenDark], [6, -46, 13, 28, P.green], [-2, -54, 12, 28, P.greenHi], [12, -34, 10, 20, P.green], [-14, -30, 11, 20, P.green]];
-  for (let i = 0; i < leaves.length; i += 1) {
-    const [dx, dy, w, h, fill] = leaves[i];
-    poly(c, [
-      { x: x + dx * s, y: y + dy * s },
-      { x: x + (dx + w) * s + sway, y: y + (dy - 10) * s },
-      { x: x + (dx + w * 0.4) * s + sway, y: y + dy * s },
-      { x: x + dx * s, y: y + (dy + 10) * s },
-    ], fill);
-    rect(c, x + (dx + 2) * s + sway * 0.6, y + (dy - 8) * s + 6, 2, Math.max(4, h * 0.35 * s), "rgba(255,255,255,.13)");
+  terracottaPot(c, x, y, s);
+
+  // The whole canopy sways a hair, anchored at the soil.
+  const sway = Math.sin(t * 1.3 + gx) * 0.035;
+  const baseY = y - 20 * s;
+  const stems = [[0, -26, 0, 0], [-5, -22, -0.18, -0.5], [5, -22, 0.18, 0.5], [-10, -13, -0.3, -0.8], [10, -13, 0.3, 0.8]];
+  c.save();
+  c.translate(x, baseY);
+  c.rotate(sway);
+  for (const [ex, ey, , side] of stems) {
+    plantStem(c, side * 1.5 * s, 3 * s, ex * 0.3 * s, ey * 0.65 * s, ex * s, ey * s, Math.max(1.4, 2.2 * s));
   }
-  rect(c, x - 1, y - 44 * s, 2, 34 * s, P.greenDark);
+  // Back (dark) leaves first, bright young leaves on top.
+  // [dx, dy, angle, length, width, fill, vein]
+  const leaves = [
+    [-4, -24, -0.6, 16, 6, LEAF_DARK, null],
+    [4, -25, 0.58, 17, 6, LEAF_DARK, null],
+    [-10, -14, -1.05, 14, 5.5, LEAF_DARK, null],
+    [10, -15, 1.02, 14, 5.5, LEAF_DARK, null],
+    [0, -27, 0.02, 19, 7, LEAF_GREEN, "#2f4a35"],
+    [-3, -20, -0.36, 16, 6.5, LEAF_MID, "#2f4a35"],
+    [3, -20, 0.38, 16, 6.5, LEAF_MID, "#2f4a35"],
+    [-8, -12, -0.88, 13, 5, LEAF_LIGHT, "#3f6340"],
+    [7, -13, 0.84, 13, 5, LEAF_LIGHT, "#3f6340"],
+    [-1, -16, -0.06, 15, 5.5, LEAF_LIME, "#56814f"],
+  ];
+  for (const [dx, dy, angle, len, width, fill, vein] of leaves) {
+    plantLeaf(c, dx * s, dy * s, angle, len * s, width * s, fill, vein);
+  }
+  c.restore();
 }
 
 function drawCooler(c, gx, gy) {
@@ -893,11 +1053,48 @@ function drawCabinet(c, gx, gy) {
     rect(c, x - 13, y - 34 + d * 19, 26, 2, "#93b6ba");
     rect(c, x - 4, y - 28 + d * 19, 8, 2, P.gold);
   }
-  // A tiny trailing plant and a pile of folders on top.
-  rect(c, x - 12, y - 48, 12, 10, P.cream); rect(c, x - 12, y - 48, 2, 10, P.red);
-  rect(c, x + 3, y - 45, 9, 7, "#c77a5d");
-  rect(c, x + 5, y - 50, 3, 5, P.green); rect(c, x + 8, y - 52, 2, 7, P.greenHi);
-  rect(c, x + 6, y - 52, 5, 2, P.green);
+  // A pile of folders, and a small trailing plant beside them.
+  rect(c, x - 13, y - 48, 12, 10, P.cream); rect(c, x - 13, y - 48, 2, 10, P.red);
+  rect(c, x - 11, y - 45, 10, 1, "#c9bcae");
+  rect(c, x + 2, y - 44, 9, 6, "#c77a5d"); rect(c, x + 2, y - 44, 9, 1, "#e0a07f");
+  drawCabinetPlant(c, x + 9, y - 38);
+}
+
+/** A little potted pothos on the filing cabinet, trailing down its side. */
+function drawCabinetPlant(c, x, y) {
+  // Back leaves first, fanning up out of the pot.
+  plantLeaf(c, x - 2, y - 9, -0.72, 10, 4.2, LEAF_DARK, null);
+  plantLeaf(c, x + 2, y - 9, 0.74, 10, 4.2, LEAF_DARK, null);
+  // Short vine tumbling down the cabinet's right edge.
+  c.strokeStyle = STEM;
+  c.lineWidth = 1.2;
+  c.lineCap = "round";
+  c.beginPath();
+  c.moveTo(x + 3, y - 8);
+  c.bezierCurveTo(x + 10, y - 6, x + 9, y + 6, x + 11, y + 15);
+  c.stroke();
+  const vine = [
+    [x + 7, y - 4, 0.95, 7, 3.4, LEAF_GREEN],
+    [x + 9, y + 1, 1.25, 6.5, 3.2, LEAF_DARK],
+    [x + 8, y + 6, 0.55, 7, 3.4, LEAF_LIGHT],
+    [x + 11, y + 10, 1.2, 6.5, 3.2, LEAF_MID],
+    [x + 10, y + 14, 0.5, 6.5, 3.2, LEAF_GREEN],
+  ];
+  for (const [lx, ly, angle, len, width, fill] of vine) {
+    plantLeaf(c, lx, ly, angle, len, width, fill, null);
+  }
+  // Terracotta pot.
+  poly(c, [
+    { x: x - 5, y: y - 8 }, { x: x + 5, y: y - 8 },
+    { x: x + 4, y: y }, { x: x - 4, y: y },
+  ], POT_BODY);
+  poly(c, [{ x: x + 1, y: y - 8 }, { x: x + 5, y: y - 8 }, { x: x + 4, y }, { x: x + 1, y }], POT_SHADE);
+  rect(c, x - 6, y - 10, 12, 3, POT_HI);
+  rect(c, x - 6, y - 8, 12, 1, POT_DARK);
+  // Bright young leaves in front.
+  plantLeaf(c, x, y - 10, 0.06, 11, 4.6, LEAF_GREEN, "#2f4a35");
+  plantLeaf(c, x - 1, y - 10, -0.42, 9.5, 4.2, LEAF_LIGHT, "#3f6340");
+  plantLeaf(c, x + 1, y - 10, 0.48, 9.5, 4.2, LEAF_MID, "#2f4a35");
 }
 
 function drawBoxes(c, gx, gy, t) {
